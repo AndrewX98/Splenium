@@ -79,10 +79,18 @@ fn peephole(ops: Vec<Op>) -> Vec<Op> {
                 out.push(Op::new(Kind::Set(value), src));
             }
             Kind::Clear => {
+                if matches!(out.last().map(|op| &op.kind), Some(Kind::MulAdd(_))) {
+                    // A multiply-add already stores zero into the current cell.
+                    continue;
+                }
                 drop_dead_tail(&mut out);
                 out.push(Op::new(Kind::Clear, src));
             }
             Kind::Add(delta) => {
+                if delta == 0 {
+                    // A zero add is a no-op in every context.
+                    continue;
+                }
                 if matches!(out.last().map(|op| &op.kind), Some(Kind::Set(_))) {
                     if let Some(Op {
                         kind: Kind::Set(value),
@@ -101,6 +109,17 @@ fn peephole(ops: Vec<Op>) -> Vec<Op> {
                     // starts from zero. It can not absorb the multiply-add
                     // itself: that still writes the neighbouring cells.
                     out.push(Op::new(Kind::Set(delta), src));
+                } else if matches!(out.last().map(|op| &op.kind), Some(Kind::Add(_))) {
+                    // Adjacent adds on the current cell add modulo 256. The
+                    // merged op keeps the earlier source offset.
+                    let earlier = out.pop().expect("just checked");
+                    let Kind::Add(previous) = earlier.kind else {
+                        unreachable!("just checked");
+                    };
+                    let total = previous.wrapping_add(delta);
+                    if total != 0 {
+                        out.push(Op::new(Kind::Add(total), earlier.src));
+                    }
                 } else {
                     out.push(Op::new(Kind::Add(delta), src));
                 }
@@ -122,7 +141,17 @@ fn peephole(ops: Vec<Op>) -> Vec<Op> {
                     }
                 }
                 merged.retain(|(_, factor)| *factor != 0);
-                out.push(Op::new(Kind::MulAdd(merged), src));
+                if merged.is_empty() {
+                    // An empty target list only zeroes the current cell, so it
+                    // is exactly a clear (the earlier writes are dead).
+                    if matches!(out.last().map(|op| &op.kind), Some(Kind::MulAdd(_))) {
+                        continue;
+                    }
+                    drop_dead_tail(&mut out);
+                    out.push(Op::new(Kind::Clear, src));
+                } else {
+                    out.push(Op::new(Kind::MulAdd(merged), src));
+                }
             }
             Kind::Loop(body) => out.push(Op::new(Kind::Loop(peephole(body)), src)),
             other => out.push(Op::new(other, src)),
@@ -173,6 +202,28 @@ mod tests {
             ops("+++[->++<]+++"),
             vec![Kind::Add(3), Kind::MulAdd(vec![(1, 2)]), Kind::Set(3)]
         );
+    }
+
+    #[test]
+    fn clear_after_mul_add_is_dead() {
+        // The multiply-add already stores zero into the current cell.
+        assert_eq!(ops("[->+<][-]"), vec![Kind::MulAdd(vec![(1, 1)])]);
+    }
+
+    #[test]
+    fn empty_mul_add_is_a_clear() {
+        let program = vec![op(Kind::MulAdd(vec![]))];
+        assert_eq!(kinds(&peephole(program)), vec![Kind::Clear]);
+    }
+
+    #[test]
+    fn adjacent_adds_merge() {
+        let program = vec![op(Kind::Add(1)), op(Kind::Add(2))];
+        assert_eq!(kinds(&peephole(program)), vec![Kind::Add(3)]);
+
+        // The sum wraps to zero, so the pair disappears entirely.
+        let program = vec![op(Kind::Add(255)), op(Kind::Add(1))];
+        assert!(peephole(program).is_empty());
     }
 
     #[test]
