@@ -15,8 +15,21 @@ test:
 fuzz: $(BINARY)
 	python3 tools/fuzz.py --cases 500
 
+bench:
+	python3 tools/bench.py
+
+# Build this tree and save a versioned record in bench/results/.
+bench-record:
+	python3 tools/bench_history.py record --allow-dirty
+
+bench-list:
+	python3 tools/bench_history.py list
+
+bench-report:
+	python3 tools/bench_history.py report --markdown BENCHMARKS.md
+
 clean:
 	rm -f $(BINARY)
 	cargo clean
 
-.PHONY: all test fuzz clean
+.PHONY: all test fuzz bench bench-record bench-list bench-report clean

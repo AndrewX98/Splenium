@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "recorded_at": "2026-12-06T23:47:41+00:00",
+  "label": "baseline",
+  "notes": null,
+  "git": {
+    "ref": "HEAD",
+    "sha": "6e53c6dd1de45f7175b0b360a2235bd5e05a7a57",
+    "describe": "6e53c6d",
+    "dirty": false
+  },
+  "harness": {
+    "sha": "6e53c6dd1de45f7175b0b360a2235bd5e05a7a57",
+    "dirty": true
+  },
+  "machine": {
+    "system": "Linux",
+    "release": "7.0.10-2-cachyos",
+    "machine": "x86_64",
+    "cpu": "AMD Ryzen 5 PRO 4650U with Radeon Graphics",
+    "nproc": 12,
+    "rustc": "rustc 1.99.0-nightly (0e29c21d9 2026-07-21)",
+    "cargo": "cargo 1.99.0-nightly (3efb1f477 2026-07-17)",
+    "as": "GNU assembler (GNU Binutils) 2.46.0",
+    "ld": "GNU ld (GNU Binutils) 2.46.0",
+    "machine_id": "3da7a6cd912ec08f"
+  },
+  "machine_id": "3da7a6cd912ec08f",
+  "compiler": {
+    "built_from": "6e53c6dd1de45f7175b0b360a2235bd5e05a7a57",
+    "dirty": false,
+    "size": 632072,
+    "sha256": "f809b0fdc0c0ac5b62aff867098354a81788f28e1ea7785c4ace1575cbc9c89f"
+  },
+  "opt": "-O1",
+  "cases": [
+    {
+      "name": "empty",
+      "compile_s": 0.00956405699980678,
+      "ops": 0,
+      "size": 864,
+      "run_s": 0.0005611260003206553,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "noio",
+      "compile_s": 0.009915033000652329,
+      "ops": 3,
+      "size": 888,
+      "run_s": 0.0004465420006454224,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "out",
+      "compile_s": 0.00873535900063871,
+      "ops": 2,
+      "size": 896,
+      "run_s": 0.0005012480014556786,
+      "exit": 0,
+      "stdout_sha256": "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a"
+    },
+    {
+      "name": "in",
+      "compile_s": 0.009259483000278124,
+      "ops": 2,
+      "size": 912,
+      "run_s": 0.000494715999593609,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "hello",
+      "compile_s": 0.008971671000836068,
+      "ops": 46,
+      "size": 1512,
+      "run_s": 0.0004266930009180214,
+      "exit": 0,
+      "stdout_sha256": "03ba204e50d126e4674c005e04d82e84c21366780af1f43bd54a37816b6ab340"
+    },
+    {
+      "name": "cat",
+      "compile_s": 0.008820545001071878,
+      "ops": 4,
+      "size": 984,
+      "run_s": 0.00061961000028532,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "fold",
+      "compile_s": 0.008700120000867173,
+      "ops": 17,
+      "size": 1040,
+      "run_s": 0.004501540999626741,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "loop",
+      "compile_s": 0.009534749999147607,
+      "ops": 21,
+      "size": 1056,
+      "run_s": 0.3887079639989679,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "move",
+      "compile_s": 0.010184324000874767,
+      "ops": 6,
+      "size": 920,
+      "run_s": 0.04319640899848309,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "tictactoe",
+      "compile_s": 0.024657501999172382,
+      "ops": 2769,
+      "size": 26848
+    },
+    {
+      "name": "a134393",
+      "compile_s": 0.02220927300004405,
+      "ops": 1955,
+      "size": 23488
+    }
+  ],
+  "totals": {
+    "case_count": 11,
+    "generated_size_bytes": 59408,
+    "compile_ms_median_of_cases": 9.535,
+    "run_geomean_ms": 2.207
+  }
+}
