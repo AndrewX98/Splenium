@@ -5,6 +5,7 @@
 
 mod common;
 
+use brainfuck::ir::MAX_DEPTH;
 use common::{COMPILER, Scratch, compile_in, compile_with, run, toolchain_available};
 use std::process::{Command, Stdio};
 
@@ -368,6 +369,63 @@ fn accepts_a_source_file() {
     assert_eq!(stdout, &[3]);
 }
 
+#[test]
+fn accepts_non_utf8_source_file() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+    let dir = Scratch::new("non_utf8_file");
+    let source = dir.join("src.bf");
+    std::fs::write(&source, [0xFF, b'+', b'+', b'+', b'.', 0xFE]).expect("write source");
+
+    let exe = dir.join("prog");
+    let output = Command::new(COMPILER)
+        .arg(format!("@{}", source.display()))
+        .arg(&exe)
+        .output()
+        .expect("run the compiler");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (stdout, _, code) = run(&exe, b"");
+    assert_eq!(code, 0);
+    assert_eq!(stdout, &[3]);
+}
+
+#[test]
+fn accepts_non_utf8_source_on_stdin() {
+    use std::io::Write;
+
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+    let dir = Scratch::new("non_utf8_stdin");
+    let exe = dir.join("prog");
+
+    let mut child = Command::new(COMPILER)
+        .arg("-")
+        .arg(&exe)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("run the compiler");
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(&[0xFF, b'+', b'+', b'+', b'.', 0xFE])
+        .expect("write source");
+    assert!(child.wait().expect("wait").success());
+
+    let (stdout, _, code) = run(&exe, b"");
+    assert_eq!(code, 0);
+    assert_eq!(stdout, &[3]);
+}
+
 // The committed OEIS example is exercised end to end so it cannot rot. It
 // computes A134393 from its finite differences instead of printing literals.
 #[test]
@@ -470,6 +528,59 @@ fn rejects_unbalanced_brackets() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unmatched '['"), "stderr was: {stderr}");
     assert!(!exe.exists(), "must not leave a binary behind");
+}
+
+#[test]
+fn rejects_excessive_nesting_without_panicking() {
+    let source = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
+    let dir = Scratch::new("too_deep");
+    let exe = dir.join("prog");
+
+    let output = Command::new(COMPILER)
+        .arg(&source)
+        .arg(&exe)
+        .output()
+        .expect("run the compiler");
+
+    assert!(!output.status.success());
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a rejected program must exit cleanly, not abort"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("nesting"), "stderr was: {stderr}");
+    assert!(!stderr.contains("overflow"), "stderr was: {stderr}");
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "expected one diagnostic line, got: {stderr}"
+    );
+    assert!(!exe.exists(), "must not leave a binary behind");
+}
+
+#[test]
+fn compiles_nesting_at_the_limit() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+    let source = "[".repeat(MAX_DEPTH) + &"]".repeat(MAX_DEPTH);
+    let dir = Scratch::new("max_depth");
+    let exe = dir.join("prog");
+
+    let output = Command::new(COMPILER)
+        .arg(&source)
+        .arg(&exe)
+        .output()
+        .expect("run the compiler");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(exe.is_file(), "no executable produced");
 }
 
 #[test]

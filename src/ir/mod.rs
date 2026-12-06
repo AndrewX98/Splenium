@@ -21,7 +21,7 @@ mod opt;
 mod parse;
 
 pub use opt::{Pass, PassManager, Peephole, passes};
-pub use parse::ParseError;
+pub use parse::{MAX_DEPTH, ParseError};
 
 use crate::config::Config;
 

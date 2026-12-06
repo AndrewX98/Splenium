@@ -7,12 +7,23 @@
 
 use std::fmt;
 
+/// Maximum loop nesting the parser accepts.
+///
+/// Parsing is iterative, but lowering, code emission and `Drop` recurse over
+/// the tree. Real Brainfuck nests a handful of loops; this is far above that
+/// and far below the depth at which a recursive walk overflows the stack.
+pub const MAX_DEPTH: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
     /// A `]` without a matching `[`.
     UnmatchedClose(usize),
     /// A `[` that is never closed.
     UnmatchedOpen(usize),
+    /// A `[` that would take loop nesting past [`MAX_DEPTH`].
+    TooDeep(usize),
+    /// The source is too long for 32-bit trace offsets.
+    SourceTooLong,
 }
 
 impl fmt::Display for ParseError {
@@ -23,6 +34,18 @@ impl fmt::Display for ParseError {
             }
             ParseError::UnmatchedOpen(pos) => {
                 write!(f, "unmatched '[' at byte offset {pos} (never closed)")
+            }
+            ParseError::TooDeep(pos) => {
+                write!(
+                    f,
+                    "loop nesting deeper than {MAX_DEPTH} levels at byte offset {pos}"
+                )
+            }
+            ParseError::SourceTooLong => {
+                write!(
+                    f,
+                    "source is longer than 4 GiB; the tracer only records 32-bit offsets"
+                )
             }
         }
     }
@@ -45,6 +68,13 @@ pub(crate) enum Raw {
 
 /// Parse Brainfuck source into a tree of raw operations.
 pub(crate) fn parse(src: &str) -> Result<Vec<Raw>, ParseError> {
+    // `Raw` stores byte offsets as `u32` for the `-g` tracer. Source that long
+    // is not realistic, but silently wrapping would point the tracer at the
+    // wrong bytes, so reject it once up front instead.
+    if src.len() > u32::MAX as usize {
+        return Err(ParseError::SourceTooLong);
+    }
+
     let mut stack: Vec<Vec<Raw>> = vec![Vec::new()];
     // Byte offsets of the opening brackets, for error reporting and for the
     // loops that own them.
@@ -60,6 +90,11 @@ pub(crate) fn parse(src: &str) -> Result<Vec<Raw>, ParseError> {
             b'.' => Raw::Out(pos),
             b',' => Raw::In(pos),
             b'[' => {
+                // The root group makes `stack.len()` one more than the loop
+                // depth, so this accepts exactly `MAX_DEPTH` nested loops.
+                if stack.len() > MAX_DEPTH {
+                    return Err(ParseError::TooDeep(pos as usize));
+                }
                 opens.push(pos as usize);
                 stack.push(Vec::new());
                 continue;
@@ -134,5 +169,17 @@ mod tests {
         assert_eq!(parse("[[]").unwrap_err(), ParseError::UnmatchedOpen(0));
         assert_eq!(parse("]").unwrap_err(), ParseError::UnmatchedClose(0));
         assert_eq!(parse("+[+] ]").unwrap_err(), ParseError::UnmatchedClose(5));
+    }
+
+    #[test]
+    fn rejects_too_deep_nesting() {
+        let source = "[".repeat(MAX_DEPTH + 1) + "-" + &"]".repeat(MAX_DEPTH + 1);
+        assert_eq!(parse(&source).unwrap_err(), ParseError::TooDeep(MAX_DEPTH));
+    }
+
+    #[test]
+    fn accepts_nesting_at_the_limit() {
+        let source = "[".repeat(MAX_DEPTH) + "-" + &"]".repeat(MAX_DEPTH);
+        assert!(parse(&source).is_ok());
     }
 }

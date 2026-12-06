@@ -205,17 +205,25 @@ fn parse_window(rest: &str) -> Result<u32, String> {
 }
 
 /// Read `-` (stdin), `@path` (file) or inline source.
+///
+/// Files and stdin are byte-oriented: any byte that is not a command is a
+/// comment, and that includes bytes that are not valid UTF-8. Lossy conversion
+/// is safe because valid commands are ASCII (0x00–0x7F) and an invalid UTF-8
+/// sequence can only consume continuation bytes (0x80–0xBF), which are
+/// comments, so no command byte is ever swallowed. Inline source comes from an
+/// `OsStr` and must already be valid UTF-8 on this platform.
 fn load_source(arg: &OsStr) -> Result<String, String> {
     if arg.to_str() == Some("-") {
-        let mut buffer = String::new();
+        let mut bytes = Vec::new();
         std::io::stdin()
-            .read_to_string(&mut buffer)
+            .read_to_end(&mut bytes)
             .map_err(|err| format!("failed to read stdin: {err}"))?;
-        return Ok(buffer);
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     if let Some(path) = arg.to_str().and_then(|arg| arg.strip_prefix('@')) {
-        return fs::read_to_string(path).map_err(|err| format!("{path}: {err}"));
+        let bytes = fs::read(path).map_err(|err| format!("{path}: {err}"))?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     arg.to_str()

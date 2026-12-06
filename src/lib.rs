@@ -109,6 +109,13 @@ mod tests {
         let parse = Error::from(ir::ParseError::UnmatchedOpen(3));
         assert!(parse.to_string().contains("unmatched '[' at byte offset 3"));
 
+        let deep = Error::from(ir::ParseError::TooDeep(7));
+        assert!(deep.to_string().contains("nesting"), "{deep}");
+        assert!(deep.to_string().contains('7'), "{deep}");
+
+        let long = Error::from(ir::ParseError::SourceTooLong);
+        assert!(long.to_string().contains("4 GiB"), "{long}");
+
         assert!(
             Error::MissingTool("as")
                 .to_string()
