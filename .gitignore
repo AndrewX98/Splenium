@@ -1,0 +1,5 @@
+/target
+/BrainFuck
+/.scratch
+__pycache__/
+*.pyc

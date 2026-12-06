@@ -1,0 +1,16 @@
+[package]
+name = "BrainFuck"
+version = "0.1.0"
+edition = "2024"
+
+# The library target is snake_case and is what `main.rs` and the tests import.
+# The binary keeps the package name, so the artifact stays `target/release/BrainFuck`.
+[lib]
+name = "brainfuck"
+path = "src/lib.rs"
+
+[[bin]]
+name = "BrainFuck"
+path = "src/main.rs"
+
+[dependencies]
