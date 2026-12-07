@@ -268,6 +268,9 @@ def run_conformance(ours: Path, awib: Path | None, tritium: Path | None, timeout
     engines = ["ours -O0", "ours -O1"]
     rows = []
     ok = True
+    selected = [case for case in BENCH_CASES if not only or case[0] in only]
+    _POSITION["total"] = len(selected)
+    benchmark_start = time.perf_counter()
 
     def compare(name: str, actual: bytes | None, expected: bytes) -> str:
         nonlocal ok
@@ -451,20 +454,24 @@ BENCH_CASES = [
 
 
 def median_run(command: list[str], stdin: bytes, repeat: int, timeout: float) -> dict:
-    captured = run(command, stdin=stdin, timeout=timeout)
-    if captured.returncode != 0:
-        return {"error": f"exit {captured.returncode}"}
+    # The capture run doubles as the first timed sample, so `repeat=1` costs one
+    # execution instead of two. Later samples discard stdout.
+    samples = max(repeat, 1)
     times = []
-    for _ in range(repeat):
+    captured = b""
+    for index in range(samples):
         start = time.perf_counter()
-        result = run(command, stdin=stdin, timeout=timeout, capture=False)
+        result = run(command, stdin=stdin, timeout=timeout, capture=(index == 0))
+        elapsed = time.perf_counter() - start
         if result.returncode != 0:
             return {"error": f"exit {result.returncode}"}
-        times.append(time.perf_counter() - start)
+        if index == 0:
+            captured = result.stdout
+        times.append(elapsed)
     return {
         "ms": statistics.median(times) * 1000,
-        "sha256": hashlib.sha256(captured.stdout).hexdigest(),
-        "bytes": len(captured.stdout),
+        "sha256": hashlib.sha256(captured).hexdigest(),
+        "bytes": len(captured),
     }
 
 
@@ -509,9 +516,15 @@ def row_ok(row: dict) -> bool:
     )
 
 
+_POSITION = {"index": 0, "total": 0}
+
+
 def progress(case: str, step: str, detail: str = "") -> None:
     suffix = f": {detail}" if detail else ""
-    print(f"standouts: {case}: {step}{suffix}", file=sys.stderr, flush=True)
+    position = ""
+    if _POSITION["total"]:
+        position = f"[{_POSITION['index']}/{_POSITION['total']}] "
+    print(f"{position}standouts: {case}: {step}{suffix}", file=sys.stderr, flush=True)
 
 
 def previous_compile_times(
@@ -562,10 +575,12 @@ def run_bench(
     compiler_sha = file_sha256(ours)
     rows = []
     ok = True
+    selected = [case for case in BENCH_CASES if not only or case[0] in only]
+    _POSITION["total"] = len(selected)
+    benchmark_start = time.perf_counter()
 
-    for name, repo, relative, stdin, case_timeout in BENCH_CASES:
-        if only and name not in only:
-            continue
+    for name, repo, relative, stdin, case_timeout in selected:
+        _POSITION["index"] += 1
         source = (work.parent / "src" / repo / relative) if repo else (ROOT / relative)
         if not source.is_file():
             print(f"standouts: skipping {name} (missing {source})", file=sys.stderr)
@@ -597,7 +612,9 @@ def run_bench(
         ):
             rows.append(entry["row"])
             ok &= bool(entry.get("ok", True))
-            progress(name, "cached", "same compiler and machine")
+            elapsed = time.perf_counter() - benchmark_start
+            remaining = elapsed / _POSITION["index"] * (_POSITION["total"] - _POSITION["index"])
+            progress(name, "cached", f"same compiler and machine; ETA {remaining:.0f}s")
             continue
 
         previous = previous_compile_times(cache, name, machine, compiler_sha, deps)
@@ -793,7 +810,13 @@ def run_bench(
             "ok": case_ok,
         }
         cache_path.write_text(json.dumps(cache))
-        progress(name, "done", f"{time.perf_counter() - started:.1f}s")
+        elapsed = time.perf_counter() - benchmark_start
+        remaining = elapsed / _POSITION["index"] * (_POSITION["total"] - _POSITION["index"])
+        progress(
+            name,
+            "done",
+            f"{time.perf_counter() - started:.1f}s; elapsed {elapsed:.0f}s, ETA {remaining:.0f}s",
+        )
         rows.append(row)
 
     return rows, ok
@@ -1069,7 +1092,7 @@ def main() -> int:
     parser.add_argument(
         "--reference-timeout",
         type=float,
-        default=10.0,
+        default=5.0,
         help="per-reference run cap (seconds); references are informational",
     )
     parser.add_argument(

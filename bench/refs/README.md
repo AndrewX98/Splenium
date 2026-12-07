@@ -122,7 +122,7 @@ One measurement pass fills all three tables; `bench-speed`, `bench-size` and
 `bench-compile` only choose which table to print. Results are cached per
 compiler binary, source and machine, so switching targets does not recompile or
 re-run anything. `--rebuild` ignores both the compiled artifacts and the result
-cache; `--reference-timeout` (default 10 s) caps a reference run, and
+cache; `--reference-timeout` (default 5 s) caps a reference run, and
 `--compile-timeout` (default 60 s) caps a reference build.
 
 **Speed:**
@@ -180,7 +180,9 @@ measure every entry again; afterwards the numbers are cached with the artifacts.
 
 ### Getting more accurate numbers
 
-The default is one warmup run plus `REPEAT` timed runs per program.
+The default is one warmup run plus `REPEAT` timed runs per program. Progress
+goes to stderr as `[case/total] case: step`, and each finished case prints the
+elapsed time and an ETA for the whole run.
 
 ```sh
 make bench REPEAT=9 ARGS=--refresh      # median of 9 fresh runs
