@@ -56,6 +56,7 @@ CASES = [
     Case("fold", "bench/fold.bf"),
     Case("loop", "bench/loop.bf", run_timeout=120.0),
     Case("move", "bench/move.bf"),
+    Case("scan", "bench/scan.bf", run_timeout=10.0),
     # Compile-only: they are real programs but need a terminal or take long.
     Case("tictactoe", "examples/tictactoe.bf", run=False),
     Case("a134393", "examples/a134393.bf", run=False),

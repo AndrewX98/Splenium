@@ -67,6 +67,13 @@ pub enum Kind {
     In,
     /// A plain loop: `while tape[cur] != 0 { body }`.
     Loop(Vec<Op>),
+    /// A scan loop: `while tape[cur] != target { cur = (cur + stride) & mask }`.
+    ///
+    /// Produced from a loop whose body is only pointer moves, such as `[>]`,
+    /// `[<]`, `[>>>>>>>>>]`. The pointer may wrap around the tape any number
+    /// of times; if no cell ever matches the loop does not terminate, exactly
+    /// like the source loop.
+    Scan { stride: i16, target: u8 },
 }
 
 impl PartialEq for Kind {
@@ -80,6 +87,16 @@ impl PartialEq for Kind {
             (Kind::Loop(a), Kind::Loop(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.kind == y.kind)
             }
+            (
+                Kind::Scan {
+                    stride: a,
+                    target: b,
+                },
+                Kind::Scan {
+                    stride: c,
+                    target: d,
+                },
+            ) => a == c && b == d,
             _ => false,
         }
     }
@@ -102,6 +119,7 @@ pub fn count(ops: &[Op]) -> usize {
     ops.iter()
         .map(|op| match &op.kind {
             Kind::Loop(body) => 1 + count(body),
+            Kind::Scan { .. } => 1,
             _ => 1,
         })
         .sum()

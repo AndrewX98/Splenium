@@ -130,6 +130,39 @@ fn flush(out: &mut Vec<Op>, pend: &mut Vec<Raw>, cfg: &Config) {
 }
 
 fn fold_loop(body: Vec<Raw>, src: u32, cfg: &Config) -> Op {
+    // A loop whose body is only pointer moves is a scan: `[>]`, `[<]`,
+    // `[>>>>>>>>>]`. The parser emits one `Raw::Move` per command, so a run
+    // such as `>>>` arrives as three nodes; only their sum matters because
+    // nothing observably happens between them.
+    //
+    // This must be recognised before `analyse_loop`, which rejects it because
+    // the pointer does not return to the control cell. A net move that is a
+    // whole number of tape laps leaves the pointer where it started, so it is
+    // *not* a scan; fall through and keep it as a loop.
+    let mut delta = 0i64;
+    let mut moves_only = !body.is_empty();
+    for op in &body {
+        match op {
+            Raw::Move(d, _) => delta += d,
+            _ => {
+                moves_only = false;
+                break;
+            }
+        }
+    }
+    if moves_only {
+        let tape = i64::from(cfg.semantics.tape_cells);
+        if delta.rem_euclid(tape) != 0 {
+            return Op::new(
+                Kind::Scan {
+                    stride: delta as i16,
+                    target: 0,
+                },
+                src,
+            );
+        }
+    }
+
     if let Some(kind) = analyse_loop(&body, cfg) {
         return Op::new(kind, src);
     }
@@ -388,8 +421,84 @@ mod tests {
     #[test]
     fn leaves_io_and_nested_loops_alone() {
         assert!(matches!(ops("[.[-]]")[0], Kind::Loop(_)));
-        // A loop whose body moves the pointer without returning.
-        assert!(matches!(ops("[>>]")[0], Kind::Loop(_)));
+        // A loop whose body moves the pointer and also writes is not a scan.
+        assert!(matches!(ops("[>>+]")[0], Kind::Loop(_)));
+    }
+
+    #[test]
+    fn lowers_pure_move_loops_to_scans() {
+        assert_eq!(
+            ops("[>]"),
+            vec![Kind::Scan {
+                stride: 1,
+                target: 0
+            }]
+        );
+        assert_eq!(
+            ops("[<]"),
+            vec![Kind::Scan {
+                stride: -1,
+                target: 0
+            }]
+        );
+        assert_eq!(
+            ops("[>>>]"),
+            vec![Kind::Scan {
+                stride: 3,
+                target: 0
+            }]
+        );
+        assert_eq!(
+            ops("[<<<<<<<<<]"),
+            vec![Kind::Scan {
+                stride: -9,
+                target: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn does_not_scan_whole_laps() {
+        // On a 16-cell tape `[>` x16 `]` cannot move the pointer at all: it is
+        // an ordinary loop that only terminates when the cell is zero.
+        let cfg = small_tape(16);
+        let source = format!("[{}]", ">".repeat(16));
+        assert!(matches!(ops_with(&source, &cfg)[0], Kind::Loop(_)));
+
+        // The same source is a 16-lap scan on the default 65,536-cell tape.
+        assert_eq!(
+            ops(&source),
+            vec![Kind::Scan {
+                stride: 16,
+                target: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn scan_stride_keeps_the_movement_semantics() {
+        // A run longer than the tape stays a scan; the backend applies the
+        // mask, so a stride of 19 on 16 cells is the same as 3.
+        let cfg = small_tape(16);
+        let source = format!("[{}]", ">".repeat(19));
+        assert_eq!(
+            ops_with(&source, &cfg),
+            vec![Kind::Scan {
+                stride: 19,
+                target: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn scans_are_not_folded_into_something_that_terminates() {
+        // `[>]` may scan forever when the tape has no zero. It must stay a
+        // scan (a looping construct), never become straight-line code.
+        let lowered = ops("[>]");
+        assert_eq!(lowered.len(), 1);
+        assert!(matches!(lowered[0], Kind::Scan { .. }));
+        // An even-step loop is still a loop: only pure moves become scans.
+        assert!(matches!(ops("[>++]")[0], Kind::Loop(_)));
     }
 
     #[test]

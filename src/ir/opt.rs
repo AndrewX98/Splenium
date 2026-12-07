@@ -154,6 +154,12 @@ fn peephole(ops: Vec<Op>) -> Vec<Op> {
                 }
             }
             Kind::Loop(body) => out.push(Op::new(Kind::Loop(peephole(body)), src)),
+            // A scan only reads cells and changes the pointer. It neither
+            // reads nor writes the current cell's value, so no peephole rule
+            // applies across it; pass it through untouched.
+            Kind::Scan { stride, target } => {
+                out.push(Op::new(Kind::Scan { stride, target }, src));
+            }
             other => out.push(Op::new(other, src)),
         }
     }
@@ -208,6 +214,23 @@ mod tests {
     fn clear_after_mul_add_is_dead() {
         // The multiply-add already stores zero into the current cell.
         assert_eq!(ops("[->+<][-]"), vec![Kind::MulAdd(vec![(1, 1)])]);
+    }
+
+    #[test]
+    fn scans_pass_through_the_peephole() {
+        // A scan is a loop: it reads cells along its path, so the peephole may
+        // not drop or merge operations across it.
+        assert_eq!(
+            ops("+[>]++"),
+            vec![
+                Kind::Add(1),
+                Kind::Scan {
+                    stride: 1,
+                    target: 0
+                },
+                Kind::Add(2),
+            ]
+        );
     }
 
     #[test]
