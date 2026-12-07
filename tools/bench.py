@@ -138,7 +138,11 @@ def median_run(
 
 
 def measure(
-    compiler: Path, options: argparse.Namespace, workdir: Path, cases: list[Case]
+    compiler: Path,
+    options: argparse.Namespace,
+    workdir: Path,
+    cases: list[Case],
+    fallback_opt: str | None = None,
 ) -> dict[str, dict]:
     rows: dict[str, dict] = {}
     for case in cases:
@@ -146,15 +150,32 @@ def measure(
         if not source.is_file():
             die(f"missing corpus file: {source}")
         exe = workdir / case.name
+        opt = options.opt
         try:
-            compile_s, ops, size = median_compile(
-                compiler,
-                source,
-                exe,
-                options.opt,
-                options.compile_repeat,
-                options.compile_timeout,
-            )
+            try:
+                compile_s, ops, size = median_compile(
+                    compiler,
+                    source,
+                    exe,
+                    opt,
+                    options.compile_repeat,
+                    options.compile_timeout,
+                )
+            except RuntimeError as error:
+                # Older baselines do not know newer levels (e.g. -O2). Fall back
+                # to the highest level they do support so the comparison still
+                # says something useful; the per-case `opt` records the truth.
+                if fallback_opt is None or "unknown optimization level" not in str(error):
+                    raise
+                opt = fallback_opt
+                compile_s, ops, size = median_compile(
+                    compiler,
+                    source,
+                    exe,
+                    opt,
+                    options.compile_repeat,
+                    options.compile_timeout,
+                )
         except subprocess.TimeoutExpired:
             rows[case.name] = {"error": f"compile timeout >{options.compile_timeout:g}s"}
             continue
@@ -162,7 +183,7 @@ def measure(
             rows[case.name] = {"error": str(error)}
             continue
 
-        row = {"compile_s": compile_s, "ops": ops, "size": size}
+        row = {"compile_s": compile_s, "ops": ops, "size": size, "opt": opt}
         if case.run:
             run_s, note = median_run(
                 exe, case.stdin, options.run_repeat, case.run_timeout
@@ -295,6 +316,18 @@ def render(
         lines.append(
             f"\nOutput check: {'all compared outputs match' if matched else 'MISMATCH'}"
         )
+        baseline_levels = sorted(
+            {
+                row.get("opt")
+                for row in base.values()
+                if row.get("opt") not in (None, options.opt)
+            }
+        )
+        if baseline_levels:
+            lines.append(
+                f"Note: the baseline does not support `{options.opt}`; "
+                f"it ran at {', '.join(baseline_levels)}."
+            )
     lines.append(f"\nCompiler: `{options.candidate}`  Flags: `{options.opt}`")
 
     return "\n".join(lines), matched
@@ -304,7 +337,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", default="./BrainFuck")
     parser.add_argument("--baseline", default=None)
-    parser.add_argument("--opt", default="-O1", choices=["-O0", "-O1"])
+    parser.add_argument("--opt", default="-O1", choices=["-O0", "-O1", "-O2"])
     parser.add_argument("--compile-repeat", type=int, default=5)
     parser.add_argument("--run-repeat", type=int, default=3)
     parser.add_argument("--compile-timeout", type=float, default=120.0)
@@ -312,7 +345,15 @@ def main() -> int:
     parser.add_argument("--markdown", default=None, help="write the table here")
     parser.add_argument("--only", default=None, help="comma-separated case names")
     parser.add_argument("--quick", action="store_true", help="one repetition each")
-    options = parser.parse_args()
+
+    # `--opt -O2` reads to argparse as an option with no value, because `-O2`
+    # itself starts with a dash. Join the pair before parsing.
+    argv = sys.argv[1:]
+    for index in range(len(argv) - 1):
+        if argv[index] == "--opt" and argv[index + 1].startswith("-O"):
+            argv[index : index + 2] = [f"--opt={argv[index + 1]}"]
+            break
+    options = parser.parse_args(argv)
 
     if options.compile_repeat < 1 or options.run_repeat < 1:
         die("repeat counts must be at least 1")
@@ -346,7 +387,8 @@ def main() -> int:
         if baseline is not None:
             base_dir = tempdir / "base"
             base_dir.mkdir()
-            base = measure(baseline, options, base_dir, cases)
+            fallback = "-O1" if options.opt != "-O1" else None
+            base = measure(baseline, options, base_dir, cases, fallback_opt=fallback)
 
     table, matched = render(base, cand, options, cases)
     print(table)

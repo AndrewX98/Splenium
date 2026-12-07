@@ -162,6 +162,51 @@ fn nested_inner_loop_keeps_its_neighbour_dependence() {
     }
 }
 
+/// Whole-program folding at `-O2` must be observationally identical to the
+/// unoptimized build on input-free programs that terminate. These cases cover
+/// plain arithmetic, `MulAdd`, tape wrapping, output and a silent program (which
+/// folding turns into `exit(0)`).
+#[test]
+fn o2_matches_o0_on_input_free_terminating_programs() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+
+    let programs = [
+        "",
+        "+++.",
+        "[-]+++.",
+        "-.",
+        "++++++++[>++++++++<-]>+.",
+        "++++++++[>+>+++>+++++++>++++++++++<<<<-]>>>++.>+.>.<.",
+        "++++[->+>++<<]>.>.",
+        "++[>+<-]>.",
+        "<+.",
+        "++++++++++[->+++>++++<<]>.>.",
+    ];
+
+    let dir = Scratch::new("o2_match");
+    for (index, program) in programs.iter().enumerate() {
+        let expected = interp::run(program, b"", &Semantics::default(), STEP_BUDGET)
+            .expect("the cases are balanced")
+            .expect("the cases terminate");
+
+        let o0 = compile_with(&dir, &format!("o0_{index}"), program, &["-O0"]);
+        let o2 = compile_with(&dir, &format!("o2_{index}"), program, &["-O2"]);
+        let (out0, err0, code0) = run(&o0, b"");
+        let (out2, err2, code2) = run(&o2, b"");
+
+        assert_eq!(err0, "", "case {index}: -O0 {program:?}");
+        assert_eq!(err2, "", "case {index}: -O2 {program:?}");
+        assert_eq!(code0, 0, "case {index}: -O0 {program:?}");
+        assert_eq!(code2, 0, "case {index}: -O2 {program:?}");
+        assert_eq!(out0, expected, "case {index}: -O0 {program:?}");
+        assert_eq!(out2, expected, "case {index}: -O2 {program:?}");
+        assert_eq!(out2, out0, "case {index}: {program:?}");
+    }
+}
+
 /// The random generator above can not reach a full 65,536-cell lap, so these
 /// cases exercise wrapping inside a folded loop on a deliberately tiny tape.
 /// That is the shape that used to alias distinct cells onto the control cell.

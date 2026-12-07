@@ -22,7 +22,7 @@ use crate::config::{Config, OptLevel};
 pub(crate) fn lower(raw: Vec<Raw>, cfg: &Config) -> Vec<Op> {
     match cfg.opt_level {
         OptLevel::O0 => naive(raw, cfg),
-        OptLevel::O1 => fold_group(raw, cfg),
+        OptLevel::O1 | OptLevel::O2 => fold_group(raw, cfg),
     }
 }
 
@@ -294,7 +294,7 @@ fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
                 after_clearing = true;
             }
             // I/O is observable, and a surviving loop was not folded.
-            Kind::Out | Kind::In | Kind::Loop(_) => return None,
+            Kind::Out | Kind::OutConst(_) | Kind::In | Kind::Loop(_) => return None,
         }
     }
 
@@ -319,7 +319,13 @@ fn analyse_linear(ops: &[Op], cfg: &Config) -> Option<Kind> {
             // `Clear`/`Set` overwrite a cell, a `MulAdd` reads one, I/O is
             // observable and a surviving loop is not straight-line: none of
             // them is a constant per-iteration contribution.
-            Kind::Clear | Kind::Set(_) | Kind::MulAdd(_) | Kind::Out | Kind::In | Kind::Loop(_) => {
+            Kind::Clear
+            | Kind::Set(_)
+            | Kind::MulAdd(_)
+            | Kind::Out
+            | Kind::OutConst(_)
+            | Kind::In
+            | Kind::Loop(_) => {
                 return None;
             }
         }

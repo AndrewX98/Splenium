@@ -16,7 +16,7 @@ pub const USAGE: &str = "\
 BrainFuck - compile Brainfuck to a native x86-64 executable
 
 USAGE:
-    BrainFuck <code> <out> [-O0|-O1] [-g] [-S]
+    BrainFuck <code> <out> [-O0|-O1|-O2] [-g] [-S]
 
 ARGS:
     <code>    Brainfuck source. Quote it for the shell, pass @file.bf to read a
@@ -26,6 +26,7 @@ ARGS:
 OPTIONS:
     -O0               Disable optimization: one instruction per command
     -O1               Enable optimization (default)
+    -O2               Optimize harder: a larger whole-program folding budget
     -g, --debug       Build in a tracer: the generated program prints its tape,
                       pointer and current source command to stderr.
                       Implies -O0 unless an explicit -O flag is given.
@@ -99,7 +100,7 @@ where
                 Some(level) => Flag::Level(level),
                 None if text.starts_with("-O") => {
                     return Err(format!(
-                        "unknown optimization level `{text}` (expected -O0 or -O1)"
+                        "unknown optimization level `{text}` (expected -O0, -O1 or -O2)"
                     ));
                 }
                 None => match text.strip_prefix("--trace-limit=") {
@@ -274,6 +275,10 @@ mod tests {
             request(&["+.", "prog", "-O1"]).config.opt_level,
             OptLevel::O1
         );
+        assert_eq!(
+            request(&["+.", "prog", "-O2"]).config.opt_level,
+            OptLevel::O2
+        );
         // The last flag wins, like every other compiler.
         assert_eq!(
             request(&["-O0", "+.", "prog", "-O1"]).config.opt_level,
@@ -370,14 +375,14 @@ mod tests {
 
     #[test]
     fn rejects_unknown_optimization_levels() {
-        let error = parse_args(&["-O2", "+.", "prog"]).unwrap_err();
-        assert!(
-            error.contains("unknown optimization level `-O2`"),
-            "{error}"
-        );
-        let error = parse_args(&["+.", "prog", "-O3"]).unwrap_err();
+        let error = parse_args(&["-O3", "+.", "prog"]).unwrap_err();
         assert!(
             error.contains("unknown optimization level `-O3`"),
+            "{error}"
+        );
+        let error = parse_args(&["+.", "prog", "-O9"]).unwrap_err();
+        assert!(
+            error.contains("unknown optimization level `-O9`"),
             "{error}"
         );
     }
