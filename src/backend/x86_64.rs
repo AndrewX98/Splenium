@@ -197,6 +197,34 @@ const ALIAS_DIAG: &str = "brainfuck: no aliased tape for MulAdd\n";
 /// where the prelude starts to repay itself.
 const MUL_ADD_ALIAS_THRESHOLD: usize = 40;
 
+/// Maximum number of `Scan` sites that still get the inlined SSE/block fast
+/// paths.
+///
+/// One inlined scan is several times the code of the rotated scalar loop, which
+/// is a good trade for the scans a program actually runs hot but a losing one
+/// when the same expansion is repeated at a hundred sites. `dbfi` has 11 scan
+/// sites and keeps the fast paths; `awib-0.4` has 124 and is better off with
+/// the scalar scan at every site.
+const SCAN_INLINE_SITE_LIMIT: usize = 64;
+
+/// IR op count above which scans are not inlined regardless of site count.
+///
+/// Large programs are usually large because they are big interpreters or
+/// generated code; their scans are spread over a lot of code, so the per-site
+/// code growth matters more than the per-iteration speed of any one scan.
+const LARGE_PROGRAM_OPS: usize = 4096;
+
+/// Total number of `Scan` sites, nested loops included.
+fn scan_sites(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match &op.kind {
+            Kind::Scan { .. } => 1,
+            Kind::Loop(body) => scan_sites(body),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Total number of `MulAdd` target stores in the program, nested loops
 /// included.
 ///
@@ -272,6 +300,12 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         && cfg.semantics.tape_mask() == 0xFFFF
         && mul_add_targets >= MUL_ADD_ALIAS_THRESHOLD;
 
+    // The SSE/block scan expansions are fast but large, and the cost is paid
+    // once per `Scan` site. Past either gate the scalar scan keeps the binary
+    // small without changing semantics.
+    let scan_inline = scan_sites(module.ops) <= SCAN_INLINE_SITE_LIMIT
+        && crate::ir::count(module.ops) <= LARGE_PROGRAM_OPS;
+
     let mut emitter = Generator {
         asm: prelude(uses_out, uses_in, tape_base, tape_alias),
         next_label: 0,
@@ -279,6 +313,7 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         uses_in,
         tape_base,
         tape_alias,
+        scan_inline,
         consts: Vec::new(),
     };
     emitter.emit_ops(module.ops, cfg, 0);
@@ -440,6 +475,8 @@ struct Generator {
     tape_base: bool,
     /// `r9` points into a four-way alias of the full-size tape.
     tape_alias: bool,
+    /// Whether scans may use the inlined SSE/block fast paths.
+    scan_inline: bool,
     /// Constant output blobs, in emission order, for the `.rodata` section.
     consts: Vec<Vec<u8>>,
 }
@@ -485,8 +522,16 @@ impl Generator {
         let mask = cfg.semantics.tape_mask();
         if mask == 0xFFFF {
             // On a full 65,536-cell tape `ebx` only ever holds 0..65535, so a
-            // 16-bit add wraps exactly like the mask.
-            self.line(depth, &format!("addw\t${delta}, %bx"));
+            // 16-bit increment wraps exactly like the mask, and `incw`/`decw`
+            // encode one byte shorter than `addw $±1`. This is safe only
+            // because no code observes the flags between a pointer step and
+            // the next flag-setting instruction: every consumer of a step
+            // branches on a freshly computed condition, never on these flags.
+            match delta {
+                1 => self.line(depth, "incw\t%bx"),
+                -1 => self.line(depth, "decw\t%bx"),
+                _ => self.line(depth, &format!("addw\t${delta}, %bx")),
+            }
         } else {
             self.line(depth, &format!("leal\t{delta}(%rbx), %ebx"));
             self.line(depth, &format!("andl\t${mask}, %ebx"));
@@ -525,6 +570,12 @@ impl Generator {
 
     /// Emit the untraced implementation of a scan loop.
     fn emit_fast_scan(&mut self, stride: i16, target: u8, cfg: &Config, depth: usize) {
+        // Large or scan-heavy programs keep the compact scalar scan at every
+        // site; the fast paths are only worth their code once.
+        if !self.scan_inline {
+            self.emit_scan_scalar(stride, target, cfg, depth);
+            return;
+        }
         let mask = cfg.semantics.tape_mask();
         let stride32 = i32::from(stride);
 
@@ -564,13 +615,29 @@ impl Generator {
         self.emit_scan_scalar(stride, target, cfg, depth);
     }
 
+    /// Step the pointer inside a scalar scan.
+    ///
+    /// Unlike [`Self::emit_pointer_step`], the ±1 cases keep the explicit
+    /// 16-bit add: a scalar scan is a tight, hot loop, and shortening its body
+    /// with `incw`/`decw` shifts the loop across fetch boundaries and
+    /// measurably slows long scans such as `awib-0.4`.
+    fn emit_scan_step(&mut self, stride: i16, cfg: &Config, depth: usize) {
+        let mask = cfg.semantics.tape_mask();
+        if mask == 0xFFFF {
+            self.line(depth, &format!("addw\t${stride}, %bx"));
+        } else {
+            self.line(depth, &format!("leal\t{stride}(%rbx), %ebx"));
+            self.line(depth, &format!("andl\t${mask}, %ebx"));
+        }
+    }
+
     /// A rotated scalar scan, correct for every tape size.
     fn emit_scan_scalar(&mut self, stride: i16, target: u8, cfg: &Config, depth: usize) {
         let top = self.label();
         let test = self.label();
         self.line(depth, &format!("jmp\t{test}"));
         self.line(depth, &format!("{top}:"));
-        self.emit_pointer_step(stride, cfg, depth);
+        self.emit_scan_step(stride, cfg, depth);
         self.line(depth, &format!("{test}:"));
         let text = format!("cmpb\t${target}, {}", self.cell("%rbx"));
         self.line(depth, &text);
@@ -1021,6 +1088,21 @@ mod tests {
         }
     }
 
+    /// `count` copies of the stride-1, target-0 scan that inlines to SSE.
+    fn repeated_scans(count: usize) -> Vec<ir::Op> {
+        (0..count)
+            .map(|_| {
+                ir::Op::new(
+                    Kind::Scan {
+                        stride: 1,
+                        target: 0,
+                    },
+                    0,
+                )
+            })
+            .collect()
+    }
+
     /// A `MulAdd` with enough targets to select the alias, padded with distinct
     /// targets so the interesting entries stay visible.
     fn alias_mul_add(mut moves: Vec<(u16, u8)>) -> Vec<ir::Op> {
@@ -1036,7 +1118,8 @@ mod tests {
     fn emits_core_moves() {
         let asm = asm_for("+>+.");
         assert!(asm.contains("incb\t(%rbx,%r9)"));
-        assert!(asm.contains("addw\t$1, %bx"));
+        assert!(asm.contains("incw\t%bx"));
+        assert!(!asm.contains("addw\t$1, %bx"));
         assert!(!asm.contains("andl\t$65535"));
         assert!(asm.contains("call\tflush_out"));
         assert!(asm.contains("syscall"));
@@ -1059,6 +1142,42 @@ mod tests {
         );
         assert!(other.contains("addb\t$3, (%rbx,%r9)"));
         assert!(other.contains("addb\t$-2, (%rbx,%r9)"));
+    }
+
+    #[test]
+    fn unit_pointer_moves_use_inc_and_dec() {
+        // A one-cell move on a full tape is a 16-bit inc/dec, one byte shorter
+        // than the immediate add.
+        let forward = asm_for("+>+");
+        assert!(forward.contains("incw\t%bx"), "{forward}");
+        assert!(!forward.contains("addw\t$1, %bx"), "{forward}");
+
+        let backward = asm_for("+<+");
+        assert!(backward.contains("decw\t%bx"), "{backward}");
+        assert!(!backward.contains("addw\t$-1, %bx"), "{backward}");
+
+        // Other steps keep the immediate form.
+        let two = asm_ops(&[ir::Op::new(Kind::Move(2), 0)], &Config::default());
+        assert!(two.contains("addw\t$2, %bx"), "{two}");
+        assert!(!two.contains("incw"), "{two}");
+
+        // The shortcut still applies while tracing; the tracer reads no flags.
+        let traced = emit_asm("+>+", &trace_cfg());
+        assert!(traced.contains("incw\t%bx"), "{traced}");
+
+        // A narrow tape needs the explicit mask and keeps the `leal` path.
+        let narrow = Config {
+            opt_level: crate::config::OptLevel::O0,
+            semantics: crate::config::Semantics {
+                tape_cells: 32,
+                ..crate::config::Semantics::default()
+            },
+            ..Config::default()
+        };
+        let narrow = emit_asm("+>+", &narrow);
+        assert!(!narrow.contains("incw\t%bx"), "{narrow}");
+        assert!(narrow.contains("leal\t1(%rbx), %ebx"), "{narrow}");
+        assert!(narrow.contains("andl\t$31, %ebx"), "{narrow}");
     }
 
     #[test]
@@ -1148,7 +1267,8 @@ mod tests {
             ir::Op::new(Kind::MulAdd(vec![(1, 1)]), 0),
         ];
         let asm = asm_ops(&ops, &Config::default());
-        assert!(asm.contains("addw\t$1, %bx"));
+        assert!(asm.contains("incw\t%bx"));
+        assert!(!asm.contains("addw\t$1, %bx"));
         assert!(!asm.contains("andl\t$65535"));
         assert!(asm.contains("movl\t%ebx, %edx"));
         assert!(asm.contains("addw\t$1, %dx"));
@@ -1319,6 +1439,9 @@ mod tests {
         assert!(asm.contains("andl\t$15, %ebx"));
         assert!(asm.contains("andl\t$15, %edx"));
         assert!(!asm.contains("addw\t$1, %bx"));
+        // A partial tape needs the explicit mask, so no 16-bit inc shortcut.
+        assert!(!asm.contains("incw\t%bx"));
+        assert!(!asm.contains("decw\t%bx"));
     }
 
     #[test]
@@ -1392,6 +1515,48 @@ mod tests {
         assert!(back.contains("movdqu\t-15(%rbx,%r9), %xmm0"));
         assert!(back.contains("bsrl\t%eax, %eax"));
         assert!(back.contains("addw\t$-1, %bx"));
+    }
+
+    #[test]
+    fn scan_inlining_is_size_gated() {
+        // At the limit the SSE path is still inlined at every site.
+        let fast = asm_ops(&repeated_scans(SCAN_INLINE_SITE_LIMIT), &Config::default());
+        // Each inlined forward scan has a high-lap and a low-lap block.
+        assert_eq!(
+            fast.matches("pcmpeqb\t%xmm1, %xmm0").count(),
+            2 * SCAN_INLINE_SITE_LIMIT
+        );
+        assert_eq!(
+            fast.matches("pmovmskb\t%xmm0, %eax").count(),
+            2 * SCAN_INLINE_SITE_LIMIT
+        );
+
+        // One site over the limit switches every scan to the scalar loop.
+        let scalar = asm_ops(
+            &repeated_scans(SCAN_INLINE_SITE_LIMIT + 1),
+            &Config::default(),
+        );
+        assert!(!scalar.contains("pcmpeqb"), "{scalar}");
+        assert!(!scalar.contains("pmovmskb"), "{scalar}");
+        assert_eq!(
+            scalar.matches("cmpb\t$0, (%rbx,%r9)").count(),
+            SCAN_INLINE_SITE_LIMIT + 1
+        );
+        // The tight scan loop keeps the explicit add.
+        assert!(scalar.contains("addw\t$1, %bx"));
+        assert!(!scalar.contains("incw\t%bx"));
+    }
+
+    #[test]
+    fn large_programs_use_scalar_scans() {
+        // A single scan would inline, but the program is over the op budget.
+        let mut ops = repeated_scans(1);
+        ops.extend((0..LARGE_PROGRAM_OPS).map(|_| ir::Op::new(Kind::Clear, 0)));
+        let asm = asm_ops(&ops, &Config::default());
+
+        assert!(!asm.contains("pcmpeqb"), "{asm}");
+        assert!(asm.contains("cmpb\t$0, (%rbx,%r9)"));
+        assert!(asm.contains("addw\t$1, %bx"));
     }
 
     #[test]
