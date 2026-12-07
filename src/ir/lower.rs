@@ -150,7 +150,11 @@ fn fold_loop(body: Vec<Raw>, src: u32, cfg: &Config) -> Op {
             }
         }
     }
-    if moves_only {
+    // Only stride ±1 gets the dedicated scan code shape. Wider strides need a
+    // block-unrolled loop at every source site; on a scan-heavy program such as
+    // mandelbrot (105 stride-9 scans) that almost doubles the binary for a few
+    // percent of run time. Wider scans stay a compact two-op `Loop`.
+    if moves_only && (delta == 1 || delta == -1) {
         let tape = i64::from(cfg.semantics.tape_cells);
         if delta.rem_euclid(tape) != 0 {
             return Op::new(
@@ -680,20 +684,9 @@ mod tests {
                 target: 0
             }]
         );
-        assert_eq!(
-            ops("[>>>]"),
-            vec![Kind::Scan {
-                stride: 3,
-                target: 0
-            }]
-        );
-        assert_eq!(
-            ops("[<<<<<<<<<]"),
-            vec![Kind::Scan {
-                stride: -9,
-                target: 0
-            }]
-        );
+        // Wider strides stay a compact loop: see the size note in `fold_loop`.
+        assert!(matches!(ops("[>>>]")[0], Kind::Loop(_)));
+        assert!(matches!(ops("[<<<<<<<<<]")[0], Kind::Loop(_)));
     }
 
     #[test]
@@ -704,29 +697,18 @@ mod tests {
         let source = format!("[{}]", ">".repeat(16));
         assert!(matches!(ops_with(&source, &cfg)[0], Kind::Loop(_)));
 
-        // The same source is a 16-lap scan on the default 65,536-cell tape.
-        assert_eq!(
-            ops(&source),
-            vec![Kind::Scan {
-                stride: 16,
-                target: 0
-            }]
-        );
+        // The same source is a 16-lap move on the default 65,536-cell tape;
+        // it is not a ±1 scan, so it stays a loop.
+        assert!(matches!(ops(&source)[0], Kind::Loop(_)));
     }
 
     #[test]
-    fn scan_stride_keeps_the_movement_semantics() {
-        // A run longer than the tape stays a scan; the backend applies the
-        // mask, so a stride of 19 on 16 cells is the same as 3.
+    fn wide_stride_stays_a_loop() {
+        // Only ±1 scans use the dedicated node. A stride of 19 on 16 cells is
+        // still a pure-move loop; leaving it compact avoids a code-size blowup.
         let cfg = small_tape(16);
         let source = format!("[{}]", ">".repeat(19));
-        assert_eq!(
-            ops_with(&source, &cfg),
-            vec![Kind::Scan {
-                stride: 19,
-                target: 0
-            }]
-        );
+        assert!(matches!(ops_with(&source, &cfg)[0], Kind::Loop(_)));
     }
 
     #[test]
