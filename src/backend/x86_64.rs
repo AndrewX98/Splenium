@@ -72,6 +72,7 @@ fn io_usage(ops: &[Op]) -> (bool, bool) {
                 uses_out |= out;
                 uses_in |= input;
             }
+            Kind::Scan { .. } => {}
             _ => {}
         }
     }
@@ -331,6 +332,284 @@ impl Generator {
         }
     }
 
+    /// Move the tape pointer by `delta`, wrapping exactly like the IR `Move`.
+    fn emit_pointer_step(&mut self, delta: i16, cfg: &Config, depth: usize) {
+        let mask = cfg.semantics.tape_mask();
+        if mask == 0xFFFF {
+            // On a full 65,536-cell tape `ebx` only ever holds 0..65535, so a
+            // 16-bit add wraps exactly like the mask.
+            self.line(depth, &format!("addw\t${delta}, %bx"));
+        } else {
+            self.line(depth, &format!("leal\t{delta}(%rbx), %ebx"));
+            self.line(depth, &format!("andl\t${mask}, %ebx"));
+        }
+    }
+
+    /// Emit a `Loop` (or, while tracing, the pre-scan shape of a `Scan`).
+    fn emit_loop(&mut self, src: u32, body: &[Op], cfg: &Config, depth: usize) {
+        let top = self.label();
+        if cfg.trace.is_none() {
+            // Rotate: test at the bottom, so an iteration costs one
+            // conditional branch instead of a jmp plus a test.
+            let test = self.label();
+            self.line(depth, &format!("jmp\t{test}"));
+            self.line(depth, &format!("{top}:"));
+            self.emit_ops(body, cfg, depth);
+            self.line(depth, &format!("{test}:"));
+            let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
+            self.line(depth, &text);
+            self.line(depth, &format!("jne\t{top}"));
+        } else {
+            let end = self.label();
+            self.line(depth, &format!("{top}:"));
+            // The loop test is a step too: it is where `[` shows up in the
+            // code view, including the failing test that exits. The tracer
+            // needs it first, so no rotation.
+            self.trace_point(src, cfg, depth);
+            let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
+            self.line(depth, &text);
+            self.line(depth, &format!("je\t{end}"));
+            self.emit_ops(body, cfg, depth);
+            self.line(depth, &format!("jmp\t{top}"));
+            self.line(depth, &format!("{end}:"));
+        }
+    }
+
+    /// Emit the untraced implementation of a scan loop.
+    fn emit_fast_scan(&mut self, stride: i16, target: u8, cfg: &Config, depth: usize) {
+        let mask = cfg.semantics.tape_mask();
+        let stride32 = i32::from(stride);
+
+        if mask == 0xFFFF {
+            if target == 0 && stride32 == 1 {
+                // Stride 1 searching for zero is the dbfi/memchr shape: scan
+                // 16 cells at a time with SSE2 and only look at the byte mask
+                // when a chunk contains a zero. The scan is confined to the
+                // tape, so a missing zero wraps exactly like the source loop.
+                self.emit_scan_sse_forward(depth);
+                return;
+            }
+            if target == 0 && stride32 == -1 {
+                self.emit_scan_sse_backward(depth);
+                return;
+            }
+
+            // For a stride whose block span still fits on the tape, check a
+            // run of cells with fixed displacements and update the pointer
+            // once per block. Instructions per cell drop from three to two
+            // plus the amortised pointer update, and the block is abandoned
+            // near the wrap boundary in favour of one scalar step.
+            let magnitude = stride32.unsigned_abs();
+            let block = if magnitude <= 4096 {
+                8
+            } else if magnitude <= 16_384 {
+                4
+            } else {
+                0
+            };
+            if block >= 4 {
+                self.emit_scan_block(stride32, target, block, depth);
+                return;
+            }
+        }
+
+        self.emit_scan_scalar(stride, target, cfg, depth);
+    }
+
+    /// A rotated scalar scan, correct for every tape size.
+    fn emit_scan_scalar(&mut self, stride: i16, target: u8, cfg: &Config, depth: usize) {
+        let top = self.label();
+        let test = self.label();
+        self.line(depth, &format!("jmp\t{test}"));
+        self.line(depth, &format!("{top}:"));
+        self.emit_pointer_step(stride, cfg, depth);
+        self.line(depth, &format!("{test}:"));
+        let text = format!("cmpb\t${target}, {}", self.cell("%rbx"));
+        self.line(depth, &text);
+        self.line(depth, &format!("jne\t{top}"));
+    }
+
+    /// Unrolled scan for a full tape: `block` checks, then one pointer add.
+    ///
+    /// Every displacement in a block is in bounds because the block is skipped
+    /// for a scalar step near the wrap boundary. That keeps the pointer update
+    /// a single 16-bit add, which wraps for free on a full tape.
+    fn emit_scan_block(&mut self, stride: i32, target: u8, block: usize, depth: usize) {
+        let top = self.label();
+        let scalar = self.label();
+        let done = self.label();
+        let found: Vec<String> = (0..block).map(|_| self.label()).collect();
+        let span = (block as i32 - 1) * stride.abs();
+
+        self.line(depth, &format!("{top}:"));
+        if stride > 0 {
+            // Highest displacement that still lands inside the tape.
+            let limit = 0xFFFF - span;
+            self.line(depth, &format!("cmpl\t${limit}, %ebx"));
+            self.line(depth, &format!("ja\t{scalar}"));
+        } else {
+            // Lowest (negative) displacement must not go below cell zero.
+            self.line(depth, &format!("cmpl\t${span}, %ebx"));
+            self.line(depth, &format!("jb\t{scalar}"));
+        }
+
+        for (index, label) in found.iter().enumerate() {
+            let offset = index as i32 * stride;
+            self.line(depth, &format!("cmpb\t${target}, {offset}(%rbx,%r9)"));
+            self.line(depth, &format!("je\t{label}"));
+        }
+
+        let step = (block as i32 * stride) as i16;
+        self.line(depth, &format!("addw\t${step}, %bx"));
+        self.line(depth, &format!("jmp\t{top}"));
+
+        for (index, label) in found.iter().enumerate() {
+            let offset = (index as i32 * stride) as i16;
+            self.line(depth, &format!("{label}:"));
+            if offset != 0 {
+                self.line(depth, &format!("addw\t${offset}, %bx"));
+            }
+            self.line(depth, &format!("jmp\t{done}"));
+        }
+
+        // Boundary handling: the block above ends by advancing to a cell it
+        // has not checked yet, so test that cell *before* stepping. Testing
+        // after the step would skip the cell at the far edge of the wrap
+        // (e.g. cell 0 when scanning left).
+        self.line(depth, &format!("{scalar}:"));
+        self.line(depth, &format!("cmpb\t${target}, {}", self.cell("%rbx")));
+        self.line(depth, &format!("je\t{done}"));
+        self.line(depth, &format!("addw\t${}, %bx", stride as i16));
+        self.line(depth, &format!("jmp\t{top}"));
+        self.line(depth, &format!("{done}:"));
+    }
+
+    /// SSE2 scan for a full tape, stride 1, target 0.
+    ///
+    /// The scan has to be forward in the logical (wrapped) order: finish
+    /// `[start, 65536)`, then continue with `[0, start)`. If neither contains a
+    /// zero the tape has none, so restarting the same lap is an infinite scan,
+    /// which is exactly what the source loop does. 16-byte loads never cross
+    /// the end of the tape; the last `< 16` cells use scalar checks.
+    fn emit_scan_sse_forward(&mut self, depth: usize) {
+        let high = self.label();
+        let high_hit = self.label();
+        let high_tail = self.label();
+        let low_start = self.label();
+        let low = self.label();
+        let low_hit = self.label();
+        let low_tail = self.label();
+        let wrap = self.label();
+        let done = self.label();
+
+        self.line(
+            depth,
+            "pxor\t%xmm1, %xmm1\t\t# zero bytes to compare against",
+        );
+        self.line(depth, "movl\t%ebx, %edi\t\t# first cell of this lap");
+
+        self.line(depth, &format!("{high}:"));
+        self.line(depth, "movl\t$65536, %eax");
+        self.line(depth, "subl\t%ebx, %eax");
+        self.line(depth, "cmpl\t$16, %eax");
+        self.line(depth, &format!("jl\t{high_tail}"));
+        self.line(depth, "movdqu\t(%rbx,%r9), %xmm0");
+        self.line(depth, "pcmpeqb\t%xmm1, %xmm0");
+        self.line(depth, "pmovmskb\t%xmm0, %eax");
+        self.line(depth, "testl\t%eax, %eax");
+        self.line(depth, &format!("jnz\t{high_hit}"));
+        self.line(depth, "addl\t$16, %ebx");
+        self.line(depth, &format!("jmp\t{high}"));
+        self.line(depth, &format!("{high_hit}:"));
+        self.line(depth, "bsfl\t%eax, %eax");
+        self.line(depth, "addl\t%eax, %ebx");
+        self.line(depth, &format!("jmp\t{done}"));
+
+        self.line(depth, &format!("{high_tail}:"));
+        self.line(depth, "testl\t%eax, %eax");
+        self.line(depth, &format!("je\t{low_start}"));
+        self.line(depth, "cmpb\t$0, (%rbx,%r9)");
+        self.line(depth, &format!("je\t{done}"));
+        self.line(depth, "incl\t%ebx");
+        self.line(depth, &format!("jmp\t{high}"));
+
+        self.line(depth, &format!("{low_start}:"));
+        self.line(depth, "xorl\t%ebx, %ebx");
+        self.line(depth, &format!("{low}:"));
+        self.line(depth, "movl\t%edi, %eax");
+        self.line(depth, "subl\t%ebx, %eax");
+        self.line(depth, "cmpl\t$16, %eax");
+        self.line(depth, &format!("jl\t{low_tail}"));
+        self.line(depth, "movdqu\t(%rbx,%r9), %xmm0");
+        self.line(depth, "pcmpeqb\t%xmm1, %xmm0");
+        self.line(depth, "pmovmskb\t%xmm0, %eax");
+        self.line(depth, "testl\t%eax, %eax");
+        self.line(depth, &format!("jnz\t{low_hit}"));
+        self.line(depth, "addl\t$16, %ebx");
+        self.line(depth, &format!("jmp\t{low}"));
+        self.line(depth, &format!("{low_hit}:"));
+        self.line(depth, "bsfl\t%eax, %eax");
+        self.line(depth, "addl\t%eax, %ebx");
+        self.line(depth, &format!("jmp\t{done}"));
+
+        self.line(depth, &format!("{low_tail}:"));
+        self.line(depth, "testl\t%eax, %eax");
+        self.line(depth, &format!("je\t{wrap}"));
+        self.line(depth, "cmpb\t$0, (%rbx,%r9)");
+        self.line(depth, &format!("je\t{done}"));
+        self.line(depth, "incl\t%ebx");
+        self.line(depth, &format!("jmp\t{low}"));
+
+        // A whole lap without a zero: the source loop would repeat forever.
+        self.line(depth, &format!("{wrap}:"));
+        self.line(depth, "movl\t%edi, %ebx");
+        self.line(depth, &format!("jmp\t{high}"));
+        self.line(depth, &format!("{done}:"));
+    }
+
+    /// SSE2 scan for a full tape, stride -1, target 0, scanning backwards.
+    ///
+    /// A chunk ending at the pointer is `[ptr - 15, ptr]`; the first zero in
+    /// scan order is therefore the *highest* set bit in the mask (`bsrl`).
+    /// Chunks never cross below cell 0; the last 15 cells use scalar checks,
+    /// and the scalar step wraps with a 16-bit add. That is exactly the
+    /// backward scan order, including the infinite case.
+    fn emit_scan_sse_backward(&mut self, depth: usize) {
+        let top = self.label();
+        let hit = self.label();
+        let scalar = self.label();
+        let done = self.label();
+
+        self.line(
+            depth,
+            "pxor\t%xmm1, %xmm1\t\t# zero bytes to compare against",
+        );
+        self.line(depth, &format!("{top}:"));
+        self.line(depth, "cmpl\t$15, %ebx");
+        self.line(depth, &format!("jb\t{scalar}"));
+        self.line(depth, "movdqu\t-15(%rbx,%r9), %xmm0");
+        self.line(depth, "pcmpeqb\t%xmm1, %xmm0");
+        self.line(depth, "pmovmskb\t%xmm0, %eax");
+        self.line(depth, "testl\t%eax, %eax");
+        self.line(depth, &format!("jnz\t{hit}"));
+        self.line(depth, "subl\t$16, %ebx");
+        self.line(depth, &format!("jmp\t{top}"));
+        self.line(depth, &format!("{hit}:"));
+        // Highest set bit = closest zero in the backwards direction.
+        self.line(depth, "bsrl\t%eax, %eax");
+        self.line(depth, "subl\t$15, %ebx");
+        self.line(depth, "addl\t%eax, %ebx");
+        self.line(depth, &format!("jmp\t{done}"));
+
+        self.line(depth, &format!("{scalar}:"));
+        self.line(depth, "cmpb\t$0, (%rbx,%r9)");
+        self.line(depth, &format!("je\t{done}"));
+        // `addw` wraps cell 0 to cell 65,535, unlike a 32-bit subtract.
+        self.line(depth, "addw\t$-1, %bx");
+        self.line(depth, &format!("jmp\t{top}"));
+        self.line(depth, &format!("{done}:"));
+    }
+
     fn emit_ops(&mut self, ops: &[Op], cfg: &Config, depth: usize) {
         let mask = cfg.semantics.tape_mask();
 
@@ -358,16 +637,7 @@ impl Generator {
                     self.line(depth, &text);
                 }
                 Kind::Move(delta) => {
-                    if mask == 0xFFFF {
-                        // On a full 65,536-cell tape `ebx` only ever holds
-                        // 0..65535, so a 16-bit add wraps exactly like the mask.
-                        let text = format!("addw\t${}, %bx", *delta as i16);
-                        self.line(depth, &text);
-                    } else {
-                        let text = format!("leal\t{}(%rbx), %ebx", *delta as i16);
-                        self.line(depth, &text);
-                        self.line(depth, &format!("andl\t${mask}, %ebx"));
-                    }
+                    self.emit_pointer_step(*delta as i16, cfg, depth);
                 }
                 Kind::MulAdd(moves) => {
                     let text = format!("movzbl\t{}, %ecx", self.cell("%rbx"));
@@ -467,39 +737,24 @@ impl Generator {
                     self.line(depth, &format!("{done}:"));
                 }
                 Kind::Loop(body) => {
-                    let top = self.label();
-                    if cfg.trace.is_none() {
-                        // Rotate: test at the bottom, so an iteration costs one
-                        // conditional branch instead of a jmp plus a test.
-                        let test = self.label();
-                        self.line(depth, &format!("jmp\t{test}"));
-                        self.line(depth, &format!("{top}:"));
-                        self.emit_ops(body, cfg, depth);
-                        self.line(depth, &format!("{test}:"));
-                        let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
-                        self.line(depth, &text);
-                        self.line(depth, &format!("jne\t{top}"));
+                    self.emit_loop(op.src, body, cfg, depth);
+                }
+                Kind::Scan { stride, target } => {
+                    if cfg.trace.is_some() {
+                        // Keep the pre-scan `Loop([Move])` shape while tracing:
+                        // the tracer needs one snapshot per iteration, and the
+                        // rotated test would skip the first one.
+                        let body = [Op::new(Kind::Move(*stride as u16), op.src)];
+                        self.emit_loop(op.src, &body, cfg, depth);
                     } else {
-                        let end = self.label();
-                        self.line(depth, &format!("{top}:"));
-                        // The loop test is a step too: it is where `[` shows up
-                        // in the code view, including the failing test that
-                        // exits. The tracer needs it first, so no rotation.
-                        self.trace_point(op.src, cfg, depth);
-                        let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
-                        self.line(depth, &text);
-                        self.line(depth, &format!("je\t{end}"));
-                        self.emit_ops(body, cfg, depth);
-                        self.line(depth, &format!("jmp\t{top}"));
-                        self.line(depth, &format!("{end}:"));
+                        self.emit_fast_scan(*stride, *target, cfg, depth);
                     }
                 }
             }
 
             // Body operations carry their own trace points, and the loop test
-            // is traced above, so the `Loop` node itself adds none. Everything
-            // else gets exactly one snapshot, after it has run for real.
-            if !matches!(op.kind, Kind::Loop(_)) {
+            // is traced above, so `Loop` and its `Scan` lowering add none here.
+            if !matches!(op.kind, Kind::Loop(_) | Kind::Scan { .. }) {
                 self.trace_point(op.src, cfg, depth);
             }
         }
@@ -748,15 +1003,116 @@ mod tests {
 
     #[test]
     fn loops_have_one_back_edge() {
-        // `[>>]` cannot be folded: the pointer does not return to its cell.
-        let plain = asm_for("[>>]");
+        // `[>++<]` has an even step, so it cannot be folded into a scan or a
+        // multiply-add and stays a real loop.
+        let plain = asm_for("[>++<]");
         assert!(plain.contains("jne\t.Lprogram_0"));
         assert!(!plain.contains("jmp\t.Lprogram_0"));
 
         // The tracer needs the test to be the first snapshot of an iteration.
-        let traced = emit_asm("[>>]", &trace_cfg());
+        let traced = emit_asm("[>++<]", &trace_cfg());
         assert!(traced.contains("jmp\t.Lprogram_0"));
         assert!(traced.contains("je\t.Lprogram_1"));
+    }
+
+    #[test]
+    fn stride_one_scans_use_a_simd_inner_loop() {
+        let scan = [ir::Op::new(
+            Kind::Scan {
+                stride: 1,
+                target: 0,
+            },
+            0,
+        )];
+        let asm = asm_ops(&scan, &Config::default());
+        assert!(asm.contains("pcmpeqb\t%xmm1, %xmm0"));
+        assert!(asm.contains("pmovmskb\t%xmm0, %eax"));
+        assert!(asm.contains("bsfl\t%eax, %eax"));
+        // A full lap without a zero restarts at the saved lap start, so the
+        // scan can never silently terminate.
+        assert!(asm.contains("movl\t%edi, %ebx"));
+        assert!(asm.contains("jl\t.Lprogram_"));
+
+        // Traced builds must keep the old loop shape.
+        let traced = asm_ops(&scan, &trace_cfg());
+        assert!(!traced.contains("pcmpeqb"));
+        assert!(traced.contains("call\ttrace"));
+
+        // The backward scan mirrors it with `bsrl` and a chunk ending at the
+        // pointer.
+        let back = asm_ops(
+            &[ir::Op::new(
+                Kind::Scan {
+                    stride: -1,
+                    target: 0,
+                },
+                0,
+            )],
+            &Config::default(),
+        );
+        assert!(back.contains("movdqu\t-15(%rbx,%r9), %xmm0"));
+        assert!(back.contains("bsrl\t%eax, %eax"));
+        assert!(back.contains("addw\t$-1, %bx"));
+    }
+
+    #[test]
+    fn wide_scans_check_several_cells_per_pointer_update() {
+        let asm = asm_ops(
+            &[ir::Op::new(
+                Kind::Scan {
+                    stride: 9,
+                    target: 0,
+                },
+                0,
+            )],
+            &Config::default(),
+        );
+        // One pointer update per block, not per checked cell.
+        assert!(asm.contains("addw\t$72, %bx"));
+        assert!(asm.contains("cmpb\t$0, 63(%rbx,%r9)"));
+        assert!(asm.contains("je\t.Lprogram_"));
+        // Boundary cells fall back to a scalar step that wraps with addw.
+        assert!(asm.contains("addw\t$9, %bx"));
+
+        // Negative strides use negative displacements and a lower bound.
+        let back = asm_ops(
+            &[ir::Op::new(
+                Kind::Scan {
+                    stride: -9,
+                    target: 0,
+                },
+                0,
+            )],
+            &Config::default(),
+        );
+        assert!(back.contains("cmpb\t$0, -63(%rbx,%r9)"));
+        assert!(back.contains("jb\t.Lprogram_"));
+    }
+
+    #[test]
+    fn scans_on_a_small_tape_keep_the_mask() {
+        let cfg = Config {
+            semantics: crate::config::Semantics {
+                tape_cells: 16,
+                ..crate::config::Semantics::default()
+            },
+            ..Config::default()
+        };
+        let asm = asm_ops(
+            &[ir::Op::new(
+                Kind::Scan {
+                    stride: 1,
+                    target: 0,
+                },
+                0,
+            )],
+            &cfg,
+        );
+        // No SIMD on a partial tape, and every step is masked.
+        assert!(!asm.contains("pcmpeqb"));
+        assert!(asm.contains("leal\t1(%rbx), %ebx"));
+        assert!(asm.contains("andl\t$15, %ebx"));
+        assert!(asm.contains("jne\t.Lprogram_0"));
     }
 
     #[test]

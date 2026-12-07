@@ -207,6 +207,21 @@ impl Simulator {
                 }
                 self.cells[self.ptr] = 0;
             }
+            // A scan has no observable effect beyond moving the pointer, so the
+            // simulator can execute it directly. Charge one step per tested
+            // cell so a runaway scan still trips the budget.
+            Kind::Scan { stride, target } => {
+                let tape = (self.mask + 1) as i64;
+                loop {
+                    if !self.tick() {
+                        return false;
+                    }
+                    if self.cell() == *target {
+                        break;
+                    }
+                    self.ptr = (self.ptr as i64 + i64::from(*stride)).rem_euclid(tape) as usize;
+                }
+            }
             Kind::Out => {
                 if self.out.len() >= OUTPUT_CAP {
                     return false;

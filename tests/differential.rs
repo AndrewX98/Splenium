@@ -207,6 +207,77 @@ fn o2_matches_o0_on_input_free_terminating_programs() {
     }
 }
 
+/// Scan loops are lowered to a dedicated IR node and a different code shape
+/// (SIMD or a block-unrolled stride loop). Compare terminating scans against
+/// the interpreter on the smallest legal tape, a small tape and the full tape.
+///
+/// The programs are chosen so they terminate: there is always a zero somewhere
+/// ahead in the scan direction. A scan with no zero cannot be executed here;
+/// the lowering and code-shape tests cover that case.
+#[test]
+fn terminating_scans_match_the_interpreter() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+
+    const BUDGET: u64 = 1_000_000;
+    let programs = [
+        // Zero straight ahead: the scan must not move at all.
+        "[>].".to_owned(),
+        // A short run of non-zero cells, then a zero. On the full tape this
+        // hits a zero inside the first 16-byte SIMD chunk.
+        "+>+>+>+>+<<<<[>].".to_owned(),
+        // Stride 3 with three non-zero stops.
+        "+>>>+>>>+<<<<<<[>>>].".to_owned(),
+        // Negative stride near the end of the tape, then a zero.
+        "+<+<+>[<].".to_owned(),
+        // Stride 1 across the end of the tape: cells T-3, T-2, T-1 and 0 are
+        // non-zero, so the SIMD path must wrap and find cell 1.
+        "+<+<+<+[>].".to_owned(),
+        // Stride 9, matching mandelbrot-style scans.
+        "+>>>>>>>>>+>>>>>>>>>+<<<<<<<<<<<<<<<<<<[>>>>>>>>>].".to_owned(),
+    ];
+
+    let dir = Scratch::new("scans");
+
+    for tape in [16u32, 32, 65_536] {
+        let semantics = Semantics {
+            tape_cells: tape,
+            ..Semantics::default()
+        };
+        let flag = format!("--tape-cells={tape}");
+
+        let mut cases = programs.to_vec();
+        if tape == 65_536 {
+            // Long scans crossing several 16-byte chunks. They need a tape
+            // larger than the run they fill, so keep them off the small tapes.
+            cases.push(format!("{}[<].", ">+".repeat(40)));
+            cases.push(format!("{}<{}[>].", ">+".repeat(40), "<".repeat(39)));
+            // Exactly one full SIMD chunk, and one cell short of a chunk.
+            cases.push(format!("{}<{}[>].", ">+".repeat(16), "<".repeat(15)));
+            cases.push(format!("{}<{}[>].", ">+".repeat(15), "<".repeat(14)));
+            // A run that starts at an address not aligned to 16.
+            cases.push(format!(">>>{}<{}[>].", ">+".repeat(20), "<".repeat(19)));
+        }
+
+        for (index, program) in cases.iter().enumerate() {
+            let expected = interp::run(program, b"", &semantics, BUDGET)
+                .expect("the cases are balanced")
+                .expect("the cases terminate");
+            let exe = compile_with(&dir, &format!("scan_{tape}_{index}"), program, &[&flag]);
+            let (stdout, stderr, code) = run(&exe, b"");
+
+            assert_eq!(stderr, "", "tape {tape}, case {index}: {program:?}");
+            assert_eq!(code, 0, "tape {tape}, case {index}: {program:?}");
+            assert_eq!(
+                stdout, expected,
+                "tape {tape}, case {index}: program {program:?} diverged"
+            );
+        }
+    }
+}
+
 /// The random generator above can not reach a full 65,536-cell lap, so these
 /// cases exercise wrapping inside a folded loop on a deliberately tiny tape.
 /// That is the shape that used to alias distinct cells onto the control cell.
