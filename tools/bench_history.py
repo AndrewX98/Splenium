@@ -46,6 +46,9 @@ ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "bench" / "results"
 SCHEMA = 1
 SANITIZE = re.compile(r"[^A-Za-z0-9._-]+")
+# Everything from this marker onward is hand-written prose in a Markdown report;
+# regenerating the report keeps it instead of clobbering the explanation.
+PROSE_MARKER = "<!-- bench_history:prose -->"
 
 
 def die(message: str) -> "NoReturn":
@@ -524,7 +527,17 @@ def command_report(options: argparse.Namespace) -> int:
     text = "\n".join(lines)
     print(text)
     if options.markdown:
-        Path(options.markdown).write_text(text + "\n")
+        destination = Path(options.markdown)
+        prose = ""
+        if destination.is_file():
+            previous = destination.read_text()
+            marker = previous.find(PROSE_MARKER)
+            if marker != -1:
+                prose = previous[marker:].lstrip("\n")
+        body = text + "\n"
+        if prose:
+            body += "\n" + prose
+        destination.write_text(body.rstrip("\n") + "\n")
         print(f"\nwrote {options.markdown}")
     return 0
 
