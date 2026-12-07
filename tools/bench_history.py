@@ -159,13 +159,17 @@ def tree_dirty() -> bool:
     return False
 
 
+HARNESS_PATHS = ("tools/", "bench/", "docs/optimizations/", "Makefile")
+
+
 def working_tree_dirty() -> bool:
-    """Whether the harness/docs tree differs from HEAD (records excluded)."""
+    """Whether the harness or corpus differs from HEAD (records excluded)."""
     for line in git("status", "--porcelain", "--untracked-files=all").splitlines():
         path = _porcelain_path(line)
         if path.startswith("bench/results/"):
             continue
-        return True
+        if path.startswith(HARNESS_PATHS):
+            return True
     return False
 
 
