@@ -6,8 +6,8 @@
 #
 #   git add docs tools/bench.py tools/bench_history.py bench Makefile BENCHMARKS.md
 #   git commit -m "Add optimization plan and versioned benchmark harness"
-#   ./docs/optimizations/run-lanes.sh --dry-run
-#   ./docs/optimizations/run-lanes.sh
+#   ./tools/run-lanes.sh --dry-run
+#   ./tools/run-lanes.sh
 #
 # Then review the logs and merge 01, 02, 03, 05 in that order. Run lane 04 last,
 # on the merged tree, because it records the final numbers and edits README.md.
