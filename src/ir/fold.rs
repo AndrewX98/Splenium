@@ -28,9 +28,11 @@ use super::opt::Pass;
 use super::{Kind, Op};
 use crate::config::{Config, OptLevel};
 
-/// Steps allowed under `-O1`: enough for real constant programs while keeping
-/// compiles fast.
-const O1_STEPS: u64 = 50_000_000;
+/// Steps allowed under `-O1`: enough for the constant programs we see (the
+/// largest, `bench/fold.bf`, needs well under this), while bounding the wasted
+/// work on programs that cannot be folded to roughly 50 ms. Expensive
+/// whole-program proofs belong to `-O2`.
+const O1_STEPS: u64 = 10_000_000;
 /// Steps allowed under `-O2`: large enough to finish computations like the
 /// `loop` benchmark (~5×10⁸ executed ops) at the cost of a slower compile.
 const O2_STEPS: u64 = 3_000_000_000;
