@@ -483,6 +483,35 @@ def cached(path: Path, deps: list[Path]) -> bool:
     return all(dep.is_file() and dep.stat().st_mtime <= stamp for dep in deps)
 
 
+def compile_stamp(path: Path) -> Path:
+    """Sidecar holding the compile time of an already-built artifact."""
+    return Path(str(path) + ".compile-ms")
+
+
+def read_compile_ms(path: Path) -> float | None:
+    """The compile time recorded next to `path`, if any.
+
+    Compile times are a property of the artifact, so they survive clearing the
+    result-row cache. Without this, a new compiler build (which invalidates
+    every row) reused the existing binaries and had no number to show, leaving
+    dashes in the compile table.
+    """
+    try:
+        value = float(compile_stamp(path).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def write_compile_ms(path: Path, value: float | None) -> None:
+    if value is None:
+        return
+    try:
+        compile_stamp(path).write_text(f"{value}\n")
+    except OSError:
+        pass
+
+
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -516,6 +545,13 @@ def row_ok(row: dict) -> bool:
     )
 
 
+def row_has_compile_times(row: dict) -> bool:
+    """A cached row without our compile times is incomplete for the table."""
+    return isinstance(row.get("ours compile ms"), (int, float)) and isinstance(
+        row.get("ours -O2 compile ms"), (int, float)
+    )
+
+
 _POSITION = {"index": 0, "total": 0}
 
 
@@ -531,13 +567,32 @@ def previous_compile_times(
     cache: dict, name: str, machine: str, compiler_sha: str, deps: dict
 ) -> dict:
     """Compile times are a property of the artifact, not of the run repeat."""
+    return _previous_compile_times(cache, name, machine, deps, compiler_sha)
+
+
+def previous_reference_compile_times(
+    cache: dict, name: str, machine: str, deps: dict
+) -> dict:
+    """Reference compile times do not depend on our compiler binary.
+
+    A new build of `ours` changes the result-cache key, but `awib`, `bf-llvm`
+    and `esotope` compiled exactly the same source. Looking their times up
+    across compiler hashes keeps the compile table complete instead of showing
+    a dash after every rebuild.
+    """
+    return _previous_compile_times(cache, name, machine, deps, None)
+
+
+def _previous_compile_times(
+    cache: dict, name: str, machine: str, deps: dict, compiler_sha: str | None
+) -> dict:
     source_key = next((path for path in deps if path.endswith(".bf") or path.endswith(".b")), None)
     for key, entry in cache.items():
         if (
             key.split("|", 1)[0] == name
             and isinstance(entry, dict)
             and entry.get("machine") == machine
-            and entry.get("compiler") == compiler_sha
+            and (compiler_sha is None or entry.get("compiler") == compiler_sha)
             and (source_key is None or entry.get("deps", {}).get(source_key) == deps.get(source_key))
         ):
             row = entry.get("row", {})
@@ -609,6 +664,7 @@ def run_bench(
             and entry.get("machine") == machine
             and entry.get("compiler") == compiler_sha
             and entry.get("deps") == deps
+            and row_has_compile_times(entry.get("row", {}))
         ):
             rows.append(entry["row"])
             ok &= bool(entry.get("ok", True))
@@ -618,6 +674,7 @@ def run_bench(
             continue
 
         previous = previous_compile_times(cache, name, machine, compiler_sha, deps)
+        reference_previous = previous_reference_compile_times(cache, name, machine, deps)
         limit = min(case_timeout, timeout) if timeout else case_timeout
         ref_limit = min(limit, reference_timeout) if reference_timeout else limit
         started = time.perf_counter()
@@ -626,18 +683,24 @@ def run_bench(
 
         for level, label in (("-O1", "ours"), ("-O2", "ours -O2")):
             exe = work / f"{name}{level}.ours"
-            if rebuild or not cached(exe, [source, ours]):
+            recorded = (
+                None
+                if rebuild
+                else read_compile_ms(exe) or previous.get(f"{label} compile ms")
+            )
+            if rebuild or not cached(exe, [source, ours]) or recorded is None:
                 progress(name, label, "compiling")
                 start = time.perf_counter()
                 compiled = run([str(ours), f"@{source}", str(exe), level])
                 row[f"{label} compile ms"] = (time.perf_counter() - start) * 1000
+                write_compile_ms(exe, row[f"{label} compile ms"])
                 progress(name, label, f"compiled in {row[f'{label} compile ms'] / 1000:.2f}s")
                 if compiled.returncode != 0:
                     row[label] = "compile error"
                     ok = False
                     continue
             else:
-                row[f"{label} compile ms"] = previous.get(f"{label} compile ms")
+                row[f"{label} compile ms"] = recorded
                 progress(name, label, "using cached binary")
             progress(name, label, "running")
             try:
@@ -672,16 +735,23 @@ def run_bench(
         if bf_llvm is not None:
             try:
                 exe = work / f"{name}.bfllvm"
-                if rebuild or not cached(exe, [source, bf_llvm]):
+                recorded = (
+                    None
+                    if rebuild
+                    else read_compile_ms(exe)
+                    or reference_previous.get("bf-llvm compile ms")
+                )
+                if rebuild or not cached(exe, [source, bf_llvm]) or recorded is None:
                     progress(name, "bf-llvm", "compiling")
                     start = time.perf_counter()
                     exe = compile_bf_llvm_limited(
                         bf_llvm, source, work, name, compile_timeout
                     )
                     row["bf-llvm compile ms"] = (time.perf_counter() - start) * 1000
+                    write_compile_ms(exe, row["bf-llvm compile ms"])
                     progress(name, "bf-llvm", f"compiled in {row['bf-llvm compile ms'] / 1000:.2f}s")
                 else:
-                    row["bf-llvm compile ms"] = previous.get("bf-llvm compile ms")
+                    row["bf-llvm compile ms"] = recorded
                     progress(name, "bf-llvm", "using cached binary")
                 progress(name, "bf-llvm", "running")
                 measured = median_run([str(exe)], stdin, repeat, ref_limit)
@@ -700,16 +770,23 @@ def run_bench(
         if esotope is not None:
             try:
                 exe = work / f"{name}.esotope"
-                if rebuild or not cached(exe, [source, esotope]):
+                recorded = (
+                    None
+                    if rebuild
+                    else read_compile_ms(exe)
+                    or reference_previous.get("esotope compile ms")
+                )
+                if rebuild or not cached(exe, [source, esotope]) or recorded is None:
                     progress(name, "esotope", "compiling")
                     start = time.perf_counter()
                     exe = compile_esotope_limited(
                         esotope, source, work, name, compile_timeout
                     )
                     row["esotope compile ms"] = (time.perf_counter() - start) * 1000
+                    write_compile_ms(exe, row["esotope compile ms"])
                     progress(name, "esotope", f"compiled in {row['esotope compile ms'] / 1000:.2f}s")
                 else:
-                    row["esotope compile ms"] = previous.get("esotope compile ms")
+                    row["esotope compile ms"] = recorded
                     progress(name, "esotope", "using cached binary")
                 progress(name, "esotope", "running")
                 measured = median_run([str(exe)], stdin, repeat, ref_limit)
@@ -750,7 +827,13 @@ def run_bench(
             else:
                 progress(name, "awib", "using cached C")
             if awib_ok and c_file.is_file():
-                if rebuild or not cached(awib_exe, [c_file]):
+                recorded = (
+                    None
+                    if rebuild
+                    else read_compile_ms(awib_exe)
+                    or reference_previous.get("awib compile ms")
+                )
+                if rebuild or not cached(awib_exe, [c_file]) or recorded is None:
                     progress(name, "awib", "compiling C")
                     compiled = run(["clang", "-O3", "-w", str(c_file), "-o", str(awib_exe)])
                     awib_work = True
@@ -761,8 +844,10 @@ def run_bench(
                 row["awib compile ms"] = (
                     (time.perf_counter() - start) * 1000
                     if awib_work
-                    else previous.get("awib compile ms")
+                    else recorded
                 )
+                if awib_work and compiled.returncode == 0:
+                    write_compile_ms(awib_exe, row["awib compile ms"])
                 if compiled.returncode != 0:
                     detail = compiled.stderr.decode("utf-8", "replace").strip().splitlines()
                     row["awib + cc"] = detail[-1] if detail else "cc error"
