@@ -145,6 +145,10 @@ output hash per case. The full history and per-case numbers live in
 far too slow and noisy for CI, so it is run by hand rather than by the test
 suite.
 
+For a full inventory of every optimization in this compiler, the techniques used
+by the reference tools, and a prioritized plan for closing the remaining gaps,
+see [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
+
 Measurements are versioned with the code. `make bench-record` builds the current
 tree and writes one small JSON record under `bench/results/`; `make bench-list`
 shows every recorded version; `make bench-report` regenerates `BENCHMARKS.md`

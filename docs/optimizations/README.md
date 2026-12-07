@@ -1,5 +1,9 @@
 # Performance and size work lanes
 
+> For the exhaustive inventory of implemented and reference optimizations, the
+> verified comparison, and the prioritized roadmap, see
+> [`../OPTIMIZATIONS.md`](../OPTIMIZATIONS.md).
+
 This directory splits the remaining compiler work into independent lanes that
 can run in parallel worktrees and merge with almost no conflicts. Every lane
 ends with a **before/after report** in `docs/optimizations/results/`.
