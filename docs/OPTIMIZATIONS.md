@@ -5,7 +5,7 @@ optimization used by the pinned reference compilers, and a prioritized plan to
 make this compiler decisively faster than all of them.
 
 - Repository: `/home/andrew/Files/Code/BrainFuck`
-- Compiler state: `1b8be45` (lanes 01–05 merged, reference harness added)
+- Compiler state: `240813c` (constant-trip folding, deep `-O2` fold, ELF trim, aliased tape merged)
 - References: `bench/refs/.work/src/{bf-llvm,esotope,bfopt}`, pinned in
   [`bench/refs/README.md`](../bench/refs/README.md)
 - Measured on: AMD Ryzen 5 PRO 4650U, Linux, Clang/LLVM 22
@@ -81,9 +81,21 @@ acceptance test.
 ## 2. This compiler: complete optimization inventory
 
 Pipeline: `source → parse → lower → passes → x86-64 asm → as → ld`
-(`src/lib.rs:9-17`, `src/pipeline.rs:36-60`). Only `-O0` and `-O1` exist
-(`src/config.rs:57-77`); `-O1` runs lowering fusion plus one `Peephole` pass
+(`src/lib.rs:9-17`, `src/pipeline.rs:36-60`). `-O0`, `-O1` and `-O2` exist
+(`src/config.rs:57-77`). `-O1` and `-O2` run lowering fusion, a `Peephole`
+pass, `ConstTrip` (constant-trip loop folding) and another `Peephole`; the
+whole-program `Fold` pass runs last. `-O2` gives it a much larger budget
 (`src/ir/opt.rs:50-55`).
+
+Recent dominance work:
+
+| change | where | effect |
+|---|---|---|
+| `ConstTrip` constant-trip loop folding | `src/ir/opt.rs` | folds loops with a statically known entry value and trip count; hanoi `-O1` 77 ms → 0.5 ms, loop 371 ms → 0.5 ms |
+| flat-instruction fold simulator | `src/ir/fold.rs` | ~35% faster `-O2` proofs; mandelbrot proof completes |
+| deep `-O2` fold | `src/ir/fold.rs` | mandelbrot `-O2` folds to a 6.5 KB constant binary, 1.03 s → 0.4 ms |
+| ELF size trim | `src/backend/x86_64.rs`, `src/toolchain.rs` | removes the x86 used-note and section headers: −248 B everywhere, −534 B on tiny binaries |
+| 4-way aliased tape + displaced `MulAdd` | `src/backend/x86_64.rs` | factor/mandelbrot ~5% faster, 3–7% smaller; gated by `MulAdd` target count so small programs keep the old path |
 
 ### 2.1 Front-end / parsing
 

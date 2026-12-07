@@ -26,7 +26,7 @@ fine; `make` only adds the convenience link.
 ## Usage
 
 ```
-BrainFuck <code> <out> [-O0|-O1] [-g] [-S]
+BrainFuck <code> <out> [-O0|-O1|-O2] [-g] [-S]
 
   <code>    Brainfuck source. Quote it for the shell, pass @file.bf to read a
             file, or - to read stdin.
@@ -34,6 +34,7 @@ BrainFuck <code> <out> [-O0|-O1] [-g] [-S]
 
   -O0               Disable optimization: one instruction per command
   -O1               Enable optimization (default)
+  -O2               Optimize harder: a larger whole-program folding budget
   -g, --debug       Build in a tracer: the generated program prints its tape,
                     pointer and current source command to stderr.
                     Implies -O0 unless an explicit -O flag is given.
