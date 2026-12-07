@@ -302,10 +302,7 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
 
     // The SSE/block scan expansions are fast but large, and the cost is paid
     // once per `Scan` site. Past either gate the scalar scan keeps the binary
-    // small without changing semantics. The same "small program" decision also
-    // controls the short ±1 pointer encoding: in a large program the one-byte
-    // shortening shifts hot loops across fetch boundaries and costs more in
-    // speed than it saves in size.
+    // small without changing semantics.
     let scan_inline = scan_sites(module.ops) <= SCAN_INLINE_SITE_LIMIT
         && crate::ir::count(module.ops) <= LARGE_PROGRAM_OPS;
 
@@ -317,7 +314,6 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         tape_base,
         tape_alias,
         scan_inline,
-        compact_moves: scan_inline,
         consts: Vec::new(),
     };
     emitter.emit_ops(module.ops, cfg, 0);
@@ -481,8 +477,6 @@ struct Generator {
     tape_alias: bool,
     /// Whether scans may use the inlined SSE/block fast paths.
     scan_inline: bool,
-    /// Whether ±1 pointer moves may use the shorter `incw`/`decw` encoding.
-    compact_moves: bool,
     /// Constant output blobs, in emission order, for the `.rodata` section.
     consts: Vec<Vec<u8>>,
 }
@@ -528,19 +522,8 @@ impl Generator {
         let mask = cfg.semantics.tape_mask();
         if mask == 0xFFFF {
             // On a full 65,536-cell tape `ebx` only ever holds 0..65535, so a
-            // 16-bit increment wraps exactly like the mask, and `incw`/`decw`
-            // encode one byte shorter than `addw $±1`. The shortcut is only
-            // taken in small programs: in a large one the shortening shifts
-            // hot loops across fetch boundaries and costs more in speed than
-            // it saves in size. It is safe only because no code observes the
-            // flags between a pointer step and the next flag-setting
-            // instruction: every consumer of a step branches on a freshly
-            // computed condition, never on these flags.
-            match delta {
-                1 if self.compact_moves => self.line(depth, "incw\t%bx"),
-                -1 if self.compact_moves => self.line(depth, "decw\t%bx"),
-                _ => self.line(depth, &format!("addw\t${delta}, %bx")),
-            }
+            // 16-bit add wraps exactly like the mask.
+            self.line(depth, &format!("addw\t${delta}, %bx"));
         } else {
             self.line(depth, &format!("leal\t{delta}(%rbx), %ebx"));
             self.line(depth, &format!("andl\t${mask}, %ebx"));
@@ -624,29 +607,13 @@ impl Generator {
         self.emit_scan_scalar(stride, target, cfg, depth);
     }
 
-    /// Step the pointer inside a scalar scan.
-    ///
-    /// Unlike [`Self::emit_pointer_step`], the ±1 cases keep the explicit
-    /// 16-bit add: a scalar scan is a tight, hot loop, and shortening its body
-    /// with `incw`/`decw` shifts the loop across fetch boundaries and
-    /// measurably slows long scans such as `awib-0.4`.
-    fn emit_scan_step(&mut self, stride: i16, cfg: &Config, depth: usize) {
-        let mask = cfg.semantics.tape_mask();
-        if mask == 0xFFFF {
-            self.line(depth, &format!("addw\t${stride}, %bx"));
-        } else {
-            self.line(depth, &format!("leal\t{stride}(%rbx), %ebx"));
-            self.line(depth, &format!("andl\t${mask}, %ebx"));
-        }
-    }
-
     /// A rotated scalar scan, correct for every tape size.
     fn emit_scan_scalar(&mut self, stride: i16, target: u8, cfg: &Config, depth: usize) {
         let top = self.label();
         let test = self.label();
         self.line(depth, &format!("jmp\t{test}"));
         self.line(depth, &format!("{top}:"));
-        self.emit_scan_step(stride, cfg, depth);
+        self.emit_pointer_step(stride, cfg, depth);
         self.line(depth, &format!("{test}:"));
         let text = format!("cmpb\t${target}, {}", self.cell("%rbx"));
         self.line(depth, &text);
@@ -1127,8 +1094,7 @@ mod tests {
     fn emits_core_moves() {
         let asm = asm_for("+>+.");
         assert!(asm.contains("incb\t(%rbx,%r9)"));
-        assert!(asm.contains("incw\t%bx"));
-        assert!(!asm.contains("addw\t$1, %bx"));
+        assert!(asm.contains("addw\t$1, %bx"));
         assert!(!asm.contains("andl\t$65535"));
         assert!(asm.contains("call\tflush_out"));
         assert!(asm.contains("syscall"));
@@ -1151,42 +1117,6 @@ mod tests {
         );
         assert!(other.contains("addb\t$3, (%rbx,%r9)"));
         assert!(other.contains("addb\t$-2, (%rbx,%r9)"));
-    }
-
-    #[test]
-    fn unit_pointer_moves_use_inc_and_dec() {
-        // A one-cell move on a full tape is a 16-bit inc/dec, one byte shorter
-        // than the immediate add.
-        let forward = asm_for("+>+");
-        assert!(forward.contains("incw\t%bx"), "{forward}");
-        assert!(!forward.contains("addw\t$1, %bx"), "{forward}");
-
-        let backward = asm_for("+<+");
-        assert!(backward.contains("decw\t%bx"), "{backward}");
-        assert!(!backward.contains("addw\t$-1, %bx"), "{backward}");
-
-        // Other steps keep the immediate form.
-        let two = asm_ops(&[ir::Op::new(Kind::Move(2), 0)], &Config::default());
-        assert!(two.contains("addw\t$2, %bx"), "{two}");
-        assert!(!two.contains("incw"), "{two}");
-
-        // The shortcut still applies while tracing; the tracer reads no flags.
-        let traced = emit_asm("+>+", &trace_cfg());
-        assert!(traced.contains("incw\t%bx"), "{traced}");
-
-        // A narrow tape needs the explicit mask and keeps the `leal` path.
-        let narrow = Config {
-            opt_level: crate::config::OptLevel::O0,
-            semantics: crate::config::Semantics {
-                tape_cells: 32,
-                ..crate::config::Semantics::default()
-            },
-            ..Config::default()
-        };
-        let narrow = emit_asm("+>+", &narrow);
-        assert!(!narrow.contains("incw\t%bx"), "{narrow}");
-        assert!(narrow.contains("leal\t1(%rbx), %ebx"), "{narrow}");
-        assert!(narrow.contains("andl\t$31, %ebx"), "{narrow}");
     }
 
     #[test]
@@ -1276,8 +1206,7 @@ mod tests {
             ir::Op::new(Kind::MulAdd(vec![(1, 1)]), 0),
         ];
         let asm = asm_ops(&ops, &Config::default());
-        assert!(asm.contains("incw\t%bx"));
-        assert!(!asm.contains("addw\t$1, %bx"));
+        assert!(asm.contains("addw\t$1, %bx"));
         assert!(!asm.contains("andl\t$65535"));
         assert!(asm.contains("movl\t%ebx, %edx"));
         assert!(asm.contains("addw\t$1, %dx"));
@@ -1448,9 +1377,6 @@ mod tests {
         assert!(asm.contains("andl\t$15, %ebx"));
         assert!(asm.contains("andl\t$15, %edx"));
         assert!(!asm.contains("addw\t$1, %bx"));
-        // A partial tape needs the explicit mask, so no 16-bit inc shortcut.
-        assert!(!asm.contains("incw\t%bx"));
-        assert!(!asm.contains("decw\t%bx"));
     }
 
     #[test]
@@ -1551,21 +1477,8 @@ mod tests {
             scalar.matches("cmpb\t$0, (%rbx,%r9)").count(),
             SCAN_INLINE_SITE_LIMIT + 1
         );
-        // The tight scan loop keeps the explicit add.
+        // The scalar scan steps with the ordinary 16-bit add.
         assert!(scalar.contains("addw\t$1, %bx"));
-        assert!(!scalar.contains("incw\t%bx"));
-    }
-
-    #[test]
-    fn large_programs_keep_the_immediate_pointer_step() {
-        // One ±1 move plus enough filler to cross the op gate: the short
-        // encoding is only used in small programs, where it does not disturb
-        // the layout of long-running loops.
-        let mut ops = vec![ir::Op::new(Kind::Move(1), 0)];
-        ops.extend((0..LARGE_PROGRAM_OPS).map(|_| ir::Op::new(Kind::Clear, 0)));
-        let asm = asm_ops(&ops, &Config::default());
-        assert!(asm.contains("addw\t$1, %bx"), "{asm}");
-        assert!(!asm.contains("incw\t%bx"), "{asm}");
     }
 
     #[test]
