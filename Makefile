@@ -1,5 +1,6 @@
 BINARY := BrainFuck
 SOURCES := $(shell find src -name '*.rs') Cargo.toml
+REPEAT ?= 3
 
 all: $(BINARY)
 
@@ -29,6 +30,18 @@ fuzz: $(BINARY)
 bench: $(BINARY)
 	python3 tools/bench.py
 
+# Runtime against awib and Tritium, best per row highlighted.
+bench-speed: $(BINARY)
+	python3 bench/refs/standouts.py --mode bench --table speed --repeat $(REPEAT)
+
+# Generated binary sizes for the same corpus.
+bench-size: $(BINARY)
+	python3 bench/refs/standouts.py --mode bench --table size --repeat 1
+
+# Build (if needed) and print the pinned awib and Tritium binaries.
+refs:
+	python3 bench/refs/standouts.py --mode paths
+
 # Build this tree and save a versioned record in bench/results/.
 bench-record:
 	python3 tools/bench_history.py record --allow-dirty
@@ -47,4 +60,4 @@ clean:
 	rm -f $(BINARY)
 	cargo clean
 
-.PHONY: all test conformance standouts torture fuzz bench bench-record bench-list bench-report bench-refs clean
+.PHONY: all test conformance standouts torture fuzz bench bench-speed bench-size refs bench-record bench-list bench-report bench-refs clean

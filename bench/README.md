@@ -18,7 +18,13 @@ timing, not for CI.
 | `scan.bf` | long stride-1 scans back and forth over a non-zero run | scan-loop lowering (SIMD and stride blocks) |
 
 `examples/tictactoe.bf` and `examples/a134393.bf` are also measured
-compile-only by the harness.
+compile-only by the harness. `examples/lostkingdom.bf` is an interactive text
+adventure: it compiles, but it is not part of any batch benchmark.
+
+The cross-reference benchmark (`make bench-speed` / `make bench-size`) uses
+larger programs — `mandelbrot`, `dbfi`, `factor`, `hanoi`, `long` and awib's own
+92 KB output — fetched from pinned repositories instead of vendored here. See
+[`refs/README.md`](refs/README.md).
 
 `tools/bench.py` prints one table. `tools/bench_history.py` builds a version,
 runs the harness and stores the result as a JSON record in `bench/results/`, so

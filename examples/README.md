@@ -31,6 +31,36 @@ multiplication and only a few thousand operations.
 print a different number of terms. The comments in the `.bf` itself describe the
 tape layout and the routine boundaries.
 
+## `lostkingdom.bf`
+
+Jon Ripley's *Lost Kingdom* v011, a text adventure written in Brainfuck
+(2.1 MB of source). It is interactive, so it is not part of the batch
+benchmark corpus.
+
+```console
+$ ./BrainFuck @examples/lostkingdom.bf lostkingdom
+$ ./lostkingdom
+Lost Kingdom
+(C) Jon Ripley 2004, 2005
+Brainfuck Edition v0.11
+
+To read the back-story enter '!'.
+For a list of commands enter '?'.
+
+Enable long room descriptions (Y/N) ? N
+You are in a small hut by a dirt road.
+
+You can see:
+  some matches (2)
+
+>
+```
+
+Answer `N` (or `Y`) and type `?` for the command list. The program does not
+exit on its own; quit with `Ctrl-C`. The header credits Jon Ripley; treat this
+copy as local experimentation material and check the licence before
+redistributing it.
+
 ## `tictactoe.bf`
 
 mitxela's tic-tac-toe AI, from <https://github.com/mitxela/bf-tic-tac-toe>.

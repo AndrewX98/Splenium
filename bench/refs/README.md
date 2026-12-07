@@ -19,6 +19,12 @@ x86-64 backend is competitive and where a mature optimizing backend wins.
 make bench-refs
 # or
 python3 bench/refs/compare.py
+
+# awib + Tritium (network on first run)
+make bench-speed          # runtime table, best per row in green
+make bench-size           # generated binary sizes
+make standouts            # conformance + torture + full benchmark
+make refs                 # build and print the reference binaries
 ```
 
 First run needs network access to clone the pinned repositories and builds
@@ -77,6 +83,29 @@ python3 bench/refs/standouts.py --mode bench --repeat 3
 - `bench` runs `hello`, `sierpinski`, `mandelbrot`, `dbfi`, `factor`, `hanoi`,
   `long`, `loop` and awib's own 92 KB output. Inputs and expected outputs come
   from the pinned `matslina/bfoptimization` checkout.
+
+### Where the reference binaries are
+
+`make refs` builds them if necessary and prints their locations. Everything
+third-party lives under the ignored `bench/refs/.work/`:
+
+| tool | binary | source |
+|------|--------|--------|
+| awib | `bench/refs/.work/build/awib` | `bench/refs/.work/src/awib/` |
+| Tritium | `bench/refs/.work/build/bfi` | `bench/refs/.work/src/tritium/` |
+
+Use them directly:
+
+```sh
+# Tritium: 8-bit cells, `,` = 0 at EOF
+./bench/refs/.work/build/bfi -b -z program.bf < input > output
+
+# awib: target C, then compile it
+(printf '@lang_c\n'; cat program.bf) | ./bench/refs/.work/build/awib > program.c
+cc -O2 program.c -o program
+```
+
+Neither is committed; `make refs` is the supported way to obtain them.
 
 ### Example results
 

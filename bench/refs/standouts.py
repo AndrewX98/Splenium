@@ -479,37 +479,139 @@ def run_bench(ours: Path, awib: Path | None, tritium: Path | None, repeat: int, 
 
         rows.append(row)
 
-    columns = [
+    return rows, ok
+
+
+def format_ms(value) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return str(value)
+    return f"{value / 1000:.2f} s" if value >= 1000 else f"{value:.2f} ms"
+
+
+def format_size(value) -> str:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return str(value)
+    return f"{value:,} B"
+
+
+def paint(text: str, enabled: bool) -> str:
+    return f"\033[1;32m{text}\033[0m" if enabled else text
+
+
+def table(headers: list[str], rows: list[list[str]], best: list[set[int]], color: bool) -> None:
+    any_best = any(chosen for chosen in best)
+    # Without colour, a leading `*` marks the best cell; reserve one column so
+    # the star does not push the rest of the row out of alignment.
+    extra = 0 if color else (1 if any_best else 0)
+    widths = [
+        max([len(headers[i])] + [len(row[i]) for row in rows]) + extra
+        for i in range(len(headers))
+    ]
+    print("  ".join(header.ljust(widths[i]) for i, header in enumerate(headers)).rstrip())
+    print("  ".join("-" * width for width in widths))
+    for row, chosen in zip(rows, best):
+        cells = []
+        for i, (cell, width) in enumerate(zip(row, widths)):
+            if i in chosen:
+                if color:
+                    cells.append(paint(cell.ljust(width), True))
+                else:
+                    cells.append(("*" + cell).ljust(width))
+            else:
+                prefix = " " * extra
+                cells.append((prefix + cell).ljust(width))
+        print("  ".join(cells).rstrip())
+    if any_best:
+        print("\n" + ("best in each row is green" if color else "* = best in each row"))
+
+
+def render_bench(rows: list[dict], mode: str, color: bool) -> None:
+    if mode == "speed":
+        fields = [
+            ("ours", "ours -O1"),
+            ("ours -O2", "ours -O2"),
+            ("Tritium", "Tritium"),
+            ("awib + cc", "awib+C"),
+        ]
+        headers = ["case"] + [label for _, label in fields]
+        body = []
+        best = []
+        for row in rows:
+            body.append([row["case"]] + [format_ms(row.get(key, "—")) for key, _ in fields])
+            values = [row.get(key) for key, _ in fields]
+            numeric = [
+                (value, index + 1)
+                for index, value in enumerate(values)
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            ]
+            best.append({min(numeric)[1]} if numeric else set())
+        table(headers, body, best, color)
+        return
+
+    if mode == "size":
+        fields = [("ours size", "ours"), ("awib size", "awib+C")]
+        headers = ["case"] + [label for _, label in fields]
+        body = []
+        best = []
+        for row in rows:
+            body.append([row["case"]] + [format_size(row.get(key, "—")) for key, _ in fields])
+            values = [row.get(key) for key, _ in fields]
+            numeric = [
+                (value, index + 1)
+                for index, value in enumerate(values)
+                if isinstance(value, int) and not isinstance(value, bool)
+            ]
+            best.append({min(numeric)[1]} if numeric else set())
+        table(headers, body, best, color)
+        return
+
+    headers = [
         "case",
-        "ours",
+        "ours -O1",
         "ours -O2",
-        "ours size",
         "Tritium",
-        "awib + cc",
+        "awib+C",
+        "ours size",
         "awib size",
         "check",
     ]
-    print("| " + " | ".join(columns) + " |")
-    print("|" + "|".join("---" for _ in columns) + "|")
-
-    def cell(row: dict, column: str) -> str:
-        if column == "check":
-            bad = [
-                engine
-                for engine in ("expected", "-O2", "Tritium", "awib + cc")
-                if row.get(f"{engine} check") == "MISMATCH"
-            ]
-            return "output mismatch: " + ", ".join(bad) if bad else "ok / n/a"
-        value = row.get(column, "—")
-        if isinstance(value, float):
-            return f"{value / 1000:.2f} s" if value >= 1000 else f"{value:.2f} ms"
-        if column.endswith("size") and isinstance(value, int):
-            return f"{value:,} B"
-        return str(value)
-
+    body = []
+    best = []
     for row in rows:
-        print("| " + " | ".join(cell(row, column) for column in columns) + " |")
-    return ok
+        bad = [
+            engine
+            for engine in ("expected", "-O2", "Tritium", "awib + cc")
+            if row.get(f"{engine} check") == "MISMATCH"
+        ]
+        body.append(
+            [
+                row["case"],
+                format_ms(row.get("ours", "—")),
+                format_ms(row.get("ours -O2", "—")),
+                format_ms(row.get("Tritium", "—")),
+                format_ms(row.get("awib + cc", "—")),
+                format_size(row.get("ours size", "—")),
+                format_size(row.get("awib size", "—")),
+                "output mismatch: " + ", ".join(bad) if bad else "ok / n/a",
+            ]
+        )
+        times = [
+            (row.get(key), index)
+            for index, key in enumerate(("ours", "ours -O2", "Tritium", "awib + cc"), start=1)
+            if isinstance(row.get(key), (int, float)) and not isinstance(row.get(key), bool)
+        ]
+        sizes = [
+            (row.get(key), index)
+            for index, key in enumerate(("ours size", "awib size"), start=5)
+            if isinstance(row.get(key), int) and not isinstance(row.get(key), bool)
+        ]
+        chosen = set()
+        if times:
+            chosen.add(min(times)[1])
+        if sizes:
+            chosen.add(min(sizes)[1])
+        best.append(chosen)
+    table(headers, body, best, color)
 
 
 def main() -> int:
@@ -517,7 +619,10 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--mode", choices=["conformance", "torture", "bench", "all"], default="conformance"
+        "--mode",
+        choices=["conformance", "torture", "bench", "all", "paths"],
+        default="conformance",
+        help="`paths` prints the built reference binaries and exits",
     )
     parser.add_argument("--ours", default=str(ROOT / "target" / "release" / "BrainFuck"))
     parser.add_argument("--awib", default=None, help="existing awib binary")
@@ -525,6 +630,8 @@ def main() -> int:
     parser.add_argument("--no-awib", action="store_true")
     parser.add_argument("--no-tritium", action="store_true")
     parser.add_argument("--work", default=str(HERE / ".work"))
+    parser.add_argument("--table", choices=["full", "speed", "size"], default="full")
+    parser.add_argument("--color", choices=["auto", "always", "never"], default="auto")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=0.0, help="per-program cap; 0 disables")
     parser.add_argument("--json", default=None)
@@ -556,6 +663,14 @@ def main() -> int:
         else:
             tritium = build_tritium(ensure_repo("tritium", work), work / "build")
 
+    if options.mode == "paths":
+        print(f"awib:    {awib if awib else 'not built'}")
+        print(f"Tritium: {tritium if tritium else 'not built'}")
+        print(f"awib source:    {work / 'src' / 'awib'}")
+        print(f"Tritium source: {work / 'src' / 'tritium'}")
+        return 0
+
+    color = options.color == "always" or (options.color == "auto" and sys.stdout.isatty())
     ok = True
     if options.mode in ("conformance", "all"):
         print("## Conformance")
@@ -571,7 +686,9 @@ def main() -> int:
         needed = {case[1] for case in BENCH_CASES if case[1] is not None}
         for repo in sorted(needed):
             ensure_repo(repo, work)
-        ok &= run_bench(ours, awib, tritium, options.repeat, timeout)
+        rows, bench_ok = run_bench(ours, awib, tritium, options.repeat, timeout)
+        ok &= bench_ok
+        render_bench(rows, options.table, color)
 
     if options.json:
         Path(options.json).write_text(json.dumps({"ok": ok}, indent=2) + "\n")
