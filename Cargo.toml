@@ -14,3 +14,11 @@ name = "BrainFuck"
 path = "src/main.rs"
 
 [dependencies]
+
+# Size-focused host build: the compiler binary is the artifact users ship, so
+# trade slower link time for a smaller binary. Generated programs are unaffected.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
