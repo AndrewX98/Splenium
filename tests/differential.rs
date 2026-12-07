@@ -39,7 +39,7 @@ impl Rng {
 
 fn random_program(rng: &mut Rng) -> String {
     // Loop shapes the optimizer knows how to fold, plus some it must leave be.
-    const IDIOMS: [&str; 10] = [
+    const IDIOMS: [&str; 13] = [
         "[->+<]",
         "[->>+<<]",
         "[-]",
@@ -50,6 +50,12 @@ fn random_program(rng: &mut Rng) -> String {
         "[<+>-]",
         "[[-]]",
         "[.-]",
+        // Bottom-up shapes: the inner loops fold first. The first two leave a
+        // control-clearing op that lets the outer loop fold too; the last one
+        // must keep its outer loop because the inner effect is not constant.
+        "[[-][-]]",
+        "[[->+<][-]]",
+        "[->[->+<]<]",
     ];
 
     let mut program = String::new();
@@ -118,6 +124,42 @@ fn compiled_output_matches_the_interpreter() {
         compared >= 40,
         "only {compared} programs terminated and were compared; the generator needs adjusting"
     );
+}
+
+/// Bottom-up folding must not summarize an outer loop when the folded inner
+/// loop affects a neighbour whose value is independent of the outer control
+/// cell. Here cell 1 starts non-zero, so the inner transfer happens once; the
+/// outer loop may only be left as a runtime loop around the inlined `MulAdd`.
+#[test]
+fn nested_inner_loop_keeps_its_neighbour_dependence() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+
+    let programs = [
+        // c0 = 5, c1 = 3, c2 = 0. After the loop c2 must be 3, not a multiple
+        // of the outer control value.
+        "+++++>+++<[->[->+<]<]>.>.>.",
+        // The same, for a multi-target inner loop that writes c2 and c3.
+        "+++++>+++<[->[->+>+<<]<]>.>.>.",
+        // A control-clearing body may still fold to the inner summary.
+        "+++++>+++<[[->+<][-]]>.>.",
+        "+++++>+++<[[-][-]]>.>.",
+    ];
+
+    let dir = Scratch::new("nested_dependence");
+    for (index, program) in programs.iter().enumerate() {
+        let expected = interp::run(program, b"", &Semantics::default(), STEP_BUDGET)
+            .expect("the cases are balanced")
+            .expect("the cases terminate");
+        let exe = compile_in(&dir, program);
+        let (stdout, stderr, code) = run(&exe, b"");
+
+        assert_eq!(stderr, "", "case {index}: {program:?}");
+        assert_eq!(code, 0, "case {index}: {program:?}");
+        assert_eq!(stdout, expected, "case {index}: {program:?} diverged");
+    }
 }
 
 /// The random generator above can not reach a full 65,536-cell lap, so these
