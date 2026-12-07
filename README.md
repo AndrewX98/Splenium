@@ -124,6 +124,35 @@ three, so `255` still lines up with `0` and the brackets never touch a digit.
 * `-g` costs nothing when unused: without the flag no tracer code is emitted at
   all, and the binary is byte-for-byte what it was before.
 
+## Performance and size
+
+`make bench` builds the release compiler if needed, then compiles and runs the
+corpus in `bench/`, reporting compile time, generated size, run time and an
+output hash per case. The full history and per-case numbers live in
+[BENCHMARKS.md](BENCHMARKS.md); this is the summary for the merged tree (lanes
+01–03 plus the size-focused build profile):
+
+| measurement | baseline `6e53c6d` | merged `54b703d` |
+|-------------|--------------------:|-----------------:|
+| generated size, 11 cases | 59,408 B | 39,760 B (-33.1%) |
+| `hello` | 1,512 B | 1,288 B |
+| `tictactoe` | 26,848 B | 17,088 B (-36.4%) |
+| `a134393` | 23,488 B | 14,864 B (-36.7%) |
+| `loop.bf` wall time | 383.66 ms | 365.75 ms |
+| host compiler | 632,072 B | 432,200 B (-31.6%) |
+
+`loop.bf` runs 10^8 non-foldable iterations. That makes it useful for timing and
+far too slow and noisy for CI, so it is run by hand rather than by the test
+suite.
+
+Measurements are versioned with the code. `make bench-record` builds the current
+tree and writes one small JSON record under `bench/results/`; `make bench-list`
+shows every recorded version; `make bench-report` regenerates `BENCHMARKS.md`
+from those records. Git names the version, the JSON stores the measurement, and
+compiler binaries are rebuilt from the commit and never committed. Wall-clock
+times are only comparable within one `machine_id`, because the record hashes the
+host, Rust toolchain and binutils versions.
+
 ## Layout
 
 ```text

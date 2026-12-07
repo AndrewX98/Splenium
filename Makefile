@@ -15,7 +15,7 @@ test:
 fuzz: $(BINARY)
 	python3 tools/fuzz.py --cases 500
 
-bench:
+bench: $(BINARY)
 	python3 tools/bench.py
 
 # Build this tree and save a versioned record in bench/results/.
