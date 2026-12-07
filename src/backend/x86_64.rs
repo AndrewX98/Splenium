@@ -254,8 +254,16 @@ impl Generator {
         for op in ops {
             match &op.kind {
                 Kind::Add(delta) => {
-                    // Print in the signed form so the assembler picks imm8.
-                    let text = format!("addb\t${}, {}", *delta as i8, self.cell("%rbx"));
+                    let cell = self.cell("%rbx");
+                    let text = match *delta {
+                        // `incb`/`decb` encode one byte shorter than the
+                        // immediate forms and set the flags the same way.
+                        1 => format!("incb\t{cell}"),
+                        255 => format!("decb\t{cell}"),
+                        // Print other deltas in the signed form so the
+                        // assembler picks an imm8 encoding.
+                        _ => format!("addb\t${}, {cell}", *delta as i8),
+                    };
                     self.line(depth, &text);
                 }
                 Kind::Set(value) => {
@@ -461,11 +469,25 @@ mod tests {
     #[test]
     fn emits_core_moves() {
         let asm = asm_for("+>+.");
-        assert!(asm.contains("addb\t$1, (%rbx,%r9)"));
+        assert!(asm.contains("incb\t(%rbx,%r9)"));
         assert!(asm.contains("addw\t$1, %bx"));
         assert!(!asm.contains("andl\t$65535"));
         assert!(asm.contains("call\tflush_out"));
         assert!(asm.contains("syscall"));
+    }
+
+    #[test]
+    fn unit_adds_use_inc_and_dec() {
+        let asm = asm_for("+>-");
+        assert!(asm.contains("incb\t(%rbx,%r9)"));
+        assert!(asm.contains("decb\t(%rbx,%r9)"));
+        assert!(!asm.contains("addb\t$1, (%rbx,%r9)"));
+        assert!(!asm.contains("addb\t$-1, (%rbx,%r9)"));
+
+        // Every other delta keeps the signed imm8 form.
+        let other = asm_for("+++<--");
+        assert!(other.contains("addb\t$3, (%rbx,%r9)"));
+        assert!(other.contains("addb\t$-2, (%rbx,%r9)"));
     }
 
     #[test]
