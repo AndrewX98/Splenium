@@ -28,8 +28,12 @@ bench-list:
 bench-report:
 	python3 tools/bench_history.py report --markdown BENCHMARKS.md
 
+# Public reference compilers (network on first run; LLVM/clang/cmake/ninja).
+bench-refs: $(BINARY)
+	python3 bench/refs/compare.py
+
 clean:
 	rm -f $(BINARY)
 	cargo clean
 
-.PHONY: all test fuzz bench bench-record bench-list bench-report clean
+.PHONY: all test fuzz bench bench-record bench-list bench-report bench-refs clean
