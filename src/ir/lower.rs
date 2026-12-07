@@ -2,7 +2,8 @@
 //!
 //! At [`OptLevel::O1`] this is where the Brainfuck-specific optimizations live:
 //!
-//! * runs of `+`/`-` and `>`/`<` are summed into a single operation,
+//! * straight-line runs are aggregated into one write per touched cell plus the
+//!   movement needed to reach those cells and the run's final position,
 //! * loops are analysed statically (`[->+++<]`, `[-]`, `[+]`, ...) and turned
 //!   into straight-line multiply-adds,
 //! * everything else becomes a real loop.
@@ -67,37 +68,64 @@ fn fold_group(raw: Vec<Raw>, cfg: &Config) -> Vec<Op> {
     out
 }
 
-/// Emit pending pointer/current-cell ops, fusing neighbours of the same kind.
-/// Order is preserved because `+` and `>` touch different cells.
+/// Emit a pending run as a set of cell writes.
+///
+/// A run contains no I/O and no loops, so its only observable results are the
+/// final value of each touched cell, the final pointer offset and (for `-g`) the
+/// trace points. That lets us aggregate every write per cell, drop cells whose
+/// writes cancel, and drop movements that are not needed to reach a write or the
+/// final position.
+///
+/// The pointer starts the run at offset zero; `cur` is its running position.
 fn flush(out: &mut Vec<Op>, pend: &mut Vec<Raw>, cfg: &Config) {
     let tape = i64::from(cfg.semantics.tape_cells);
-    let mut fused: Vec<Raw> = Vec::with_capacity(pend.len());
+    // (wrapped cell offset, total delta, source of the first write to it), in
+    // first-touch order.
+    let mut cells: Vec<(i64, i64, u32)> = Vec::with_capacity(pend.len());
+    let mut cur = 0i64;
+    let mut move_src: Option<u32> = None;
 
     for op in pend.drain(..) {
-        match (fused.last_mut(), op) {
-            (Some(Raw::Add(a, _)), Raw::Add(b, _)) => *a += b,
-            (Some(Raw::Move(a, _)), Raw::Move(b, _)) => *a += b,
-            (_, op) => fused.push(op),
-        }
-    }
-
-    for op in fused {
         match op {
             Raw::Add(delta, src) => {
-                let delta = delta.rem_euclid(256) as u8;
-                if delta != 0 {
-                    out.push(Op::new(Kind::Add(delta), src));
+                let offset = cur.rem_euclid(tape);
+                match cells.iter_mut().find(|(other, ..)| *other == offset) {
+                    Some((_, total, _)) => *total += delta,
+                    None => cells.push((offset, delta, src)),
                 }
             }
             Raw::Move(delta, src) => {
-                let delta = delta.rem_euclid(tape) as u16;
-                if delta != 0 {
-                    out.push(Op::new(Kind::Move(delta), src));
-                }
+                move_src.get_or_insert(src);
+                cur += delta;
             }
             // `flush` only ever sees pointer/current-cell ops.
             Raw::Out(_) | Raw::In(_) | Raw::Loop(_, _) => unreachable!("not a pending op"),
         }
+    }
+
+    let mut here = 0i64;
+    for (offset, total, src) in cells {
+        let delta = total.rem_euclid(256) as u8;
+        if delta == 0 {
+            // The writes cancel; only reaching the cell would cost an op.
+            continue;
+        }
+        if offset != here {
+            let step = (offset - here).rem_euclid(tape);
+            if step != 0 {
+                // `move_src` is always set here: a cell other than `here` can
+                // only be touched after a move. Fall back to the write source.
+                out.push(Op::new(Kind::Move(step as u16), move_src.unwrap_or(src)));
+            }
+            here = offset;
+        }
+        out.push(Op::new(Kind::Add(delta), src));
+    }
+
+    let target = cur.rem_euclid(tape);
+    if target != here {
+        let step = (target - here).rem_euclid(tape);
+        out.push(Op::new(Kind::Move(step as u16), move_src.unwrap_or(0)));
     }
 }
 
@@ -225,6 +253,62 @@ mod tests {
     #[test]
     fn keeps_order_between_move_and_add() {
         assert_eq!(ops("+>+"), vec![Kind::Add(1), Kind::Move(1), Kind::Add(1)]);
+    }
+
+    #[test]
+    fn cancel_a_whole_lap() {
+        // A whole lap of movement returns to the same cell, so both adds land on
+        // cell 0 and become one write; the movement itself is redundant.
+        let cfg = small_tape(16);
+        let source = format!("+{}+", ">".repeat(16));
+        assert_eq!(ops_with(&source, &cfg), vec![Kind::Add(2)]);
+    }
+
+    #[test]
+    fn aggregate_revisited_cells() {
+        // Cell 1 is written on both passes; the intermediate `>` moves are kept
+        // only where they are needed to reach a cell.
+        assert_eq!(
+            ops(">+>+<+<"),
+            vec![
+                Kind::Move(1),
+                Kind::Add(2),
+                Kind::Move(1),
+                Kind::Add(1),
+                Kind::Move(65534),
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_pure_movement() {
+        // The pointer ends where it started and no cell was written.
+        assert_eq!(ops(">><<"), vec![]);
+    }
+
+    #[test]
+    fn do_not_cross_io() {
+        // `Out` is observable, so the runs on either side stay separate.
+        assert_eq!(
+            ops(">+.<"),
+            vec![Kind::Move(1), Kind::Add(1), Kind::Out, Kind::Move(65535)]
+        );
+    }
+
+    #[test]
+    fn do_not_cross_a_loop() {
+        // The outer writes are on different cells anyway, but the loop must stay
+        // between them rather than being aggregated over.
+        assert_eq!(
+            ops(">+[->+<]<+"),
+            vec![
+                Kind::Move(1),
+                Kind::Add(1),
+                Kind::MulAdd(vec![(1, 1)]),
+                Kind::Move(65535),
+                Kind::Add(1),
+            ]
+        );
     }
 
     #[test]
