@@ -60,9 +60,14 @@ pub enum OptLevel {
     /// No optimization: every source command becomes its own IR operation and
     /// no pass runs. Useful for reading the generated assembly.
     O0,
-    /// Run fusion, loop folding and the IR peephole passes (the default).
+    /// Run fusion, loop folding, the IR peephole and bounded whole-program
+    /// partial evaluation (the default).
     #[default]
     O1,
+    /// As [`OptLevel::O1`], but with a much larger partial-evaluation budget and
+    /// wall-clock deadline, for programs whose whole computation can be run at
+    /// compile time.
+    O2,
 }
 
 impl OptLevel {
@@ -71,6 +76,7 @@ impl OptLevel {
         match flag.as_bytes() {
             b"-O0" => Some(Self::O0),
             b"-O1" => Some(Self::O1),
+            b"-O2" => Some(Self::O2),
             _ => None,
         }
     }
@@ -81,6 +87,7 @@ impl fmt::Display for OptLevel {
         match self {
             Self::O0 => f.write_str("-O0"),
             Self::O1 => f.write_str("-O1"),
+            Self::O2 => f.write_str("-O2"),
         }
     }
 }
@@ -251,8 +258,10 @@ mod tests {
     fn parses_optimization_flags() {
         assert_eq!(OptLevel::from_flag("-O0"), Some(OptLevel::O0));
         assert_eq!(OptLevel::from_flag("-O1"), Some(OptLevel::O1));
-        assert_eq!(OptLevel::from_flag("-O2"), None);
+        assert_eq!(OptLevel::from_flag("-O2"), Some(OptLevel::O2));
+        assert_eq!(OptLevel::from_flag("-O3"), None);
         assert_eq!(OptLevel::from_flag("+."), None);
         assert_eq!(OptLevel::default(), OptLevel::O1);
+        assert_eq!(OptLevel::O2.to_string(), "-O2");
     }
 }

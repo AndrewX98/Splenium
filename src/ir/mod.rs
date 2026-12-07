@@ -16,6 +16,7 @@
 //! thing an optimization is allowed to move, and it never affects code
 //! generation.
 
+mod fold;
 mod lower;
 mod opt;
 mod parse;
@@ -63,6 +64,12 @@ pub enum Kind {
     Clear,
     /// Write the current cell to stdout.
     Out,
+    /// Write a statically known byte string to stdout.
+    ///
+    /// Produced by whole-program partial evaluation; the bytes are emitted from
+    /// `.rodata` and written directly, without touching the tape or the output
+    /// buffer.
+    OutConst(Vec<u8>),
     /// Read one byte from stdin into the current cell (0 on EOF).
     In,
     /// A plain loop: `while tape[cur] != 0 { body }`.
@@ -76,6 +83,7 @@ impl PartialEq for Kind {
             (Kind::Move(a), Kind::Move(b)) => a == b,
             (Kind::Set(a), Kind::Set(b)) => a == b,
             (Kind::MulAdd(a), Kind::MulAdd(b)) => a == b,
+            (Kind::OutConst(a), Kind::OutConst(b)) => a == b,
             (Kind::Clear, Kind::Clear) | (Kind::Out, Kind::Out) | (Kind::In, Kind::In) => true,
             (Kind::Loop(a), Kind::Loop(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.kind == y.kind)
@@ -129,6 +137,12 @@ mod tests {
         build(src, &Config::default()).unwrap()
     }
 
+    /// The lowered, unfused-by-folding program, before whole-program partial
+    /// evaluation can erase it.
+    fn lowered(src: &str) -> Vec<Op> {
+        lower::lower(parse::parse(src).unwrap(), &Config::default())
+    }
+
     #[test]
     fn unoptimized_build_is_a_straight_translation() {
         let cfg = Config {
@@ -149,17 +163,19 @@ mod tests {
 
     #[test]
     fn optimized_build_folds_and_peepholes() {
-        assert_eq!(kinds(&ops("+++")), vec![Kind::Add(3)]);
-        assert_eq!(
-            kinds(&ops("++++[->+<]")),
-            vec![Kind::Add(4), Kind::MulAdd(vec![(1, 1)])]
-        );
-        assert_eq!(kinds(&ops("++[-]")), vec![Kind::Clear]);
+        // A silent terminating program is dead computation: no output means no
+        // observable behaviour, so the whole program disappears.
+        assert!(ops("+++").is_empty());
+        // A program that prints becomes one constant blob.
+        assert_eq!(kinds(&ops("+++.")), vec![Kind::OutConst(vec![3])]);
+        assert_eq!(kinds(&ops("++++[->+<]>.")), vec![Kind::OutConst(vec![4])]);
+        // Input blocks folding, so the lowered/peepholed program survives.
+        assert_eq!(kinds(&ops("+++,")), vec![Kind::Add(3), Kind::In]);
     }
 
     #[test]
     fn operations_remember_the_first_command_of_a_run() {
-        let program = ops("  +++>>[->+<]");
+        let program = lowered("  +++>>[->+<]");
         // `+++` starts at byte 2, `>>` at 5, the loop at 7.
         assert_eq!(program[0].src, 2);
         assert_eq!(program[1].src, 5);
@@ -168,7 +184,7 @@ mod tests {
 
     #[test]
     fn folded_loops_point_at_the_bracket() {
-        let program = ops("+  [->+<]");
+        let program = lowered("+  [->+<]");
         assert_eq!(program[1].src, 3, "the `[` of a folded loop");
     }
 }

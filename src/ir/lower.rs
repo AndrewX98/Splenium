@@ -22,7 +22,7 @@ use crate::config::{Config, OptLevel};
 pub(crate) fn lower(raw: Vec<Raw>, cfg: &Config) -> Vec<Op> {
     match cfg.opt_level {
         OptLevel::O0 => naive(raw, cfg),
-        OptLevel::O1 => fold_group(raw, cfg),
+        OptLevel::O1 | OptLevel::O2 => fold_group(raw, cfg),
     }
 }
 

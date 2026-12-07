@@ -9,6 +9,7 @@
 //! offset of the earlier one, so the `-g` code pointer points at the first
 //! command that contributed to it.
 
+use super::fold::Fold;
 use super::{Kind, Op};
 use crate::config::{Config, OptLevel};
 
@@ -50,7 +51,11 @@ impl PassManager {
 pub fn passes(level: OptLevel) -> PassManager {
     match level {
         OptLevel::O0 => PassManager::new(Vec::new()),
-        OptLevel::O1 => PassManager::new(vec![Box::new(Peephole)]),
+        // Folding runs last: it consumes the fused, peepholed stream and, when
+        // it proves the whole program, replaces it with a constant blob.
+        OptLevel::O1 | OptLevel::O2 => {
+            PassManager::new(vec![Box::new(Peephole), Box::new(Fold::default())])
+        }
     }
 }
 
@@ -153,6 +158,19 @@ fn peephole(ops: Vec<Op>) -> Vec<Op> {
                     out.push(Op::new(Kind::MulAdd(merged), src));
                 }
             }
+            Kind::OutConst(bytes) => {
+                // Two adjacent constant writes are one write; this also keeps
+                // the backend from emitting two tables for one blob.
+                if let Some(Op {
+                    kind: Kind::OutConst(previous),
+                    ..
+                }) = out.last_mut()
+                {
+                    previous.extend_from_slice(&bytes);
+                } else {
+                    out.push(Op::new(Kind::OutConst(bytes), src));
+                }
+            }
             Kind::Loop(body) => out.push(Op::new(Kind::Loop(peephole(body)), src)),
             other => out.push(Op::new(other, src)),
         }
@@ -174,10 +192,14 @@ fn drop_dead_tail(out: &mut Vec<Op>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{build, kinds, op};
+    use crate::ir::{kinds, op};
 
+    /// Lower at `-O1` and run only the peephole pass. `build` would also run
+    /// folding, which turns these small silent programs into empty output.
     fn ops(src: &str) -> Vec<Kind> {
-        kinds(&build(src, &Config::default()).unwrap())
+        let cfg = Config::default();
+        let lowered = crate::ir::lower::lower(crate::ir::parse::parse(src).unwrap(), &cfg);
+        kinds(&peephole(lowered))
     }
 
     #[test]
@@ -239,9 +261,22 @@ mod tests {
     fn merged_operations_keep_the_earlier_position() {
         // `[-]` at byte 0 becomes `Set(2)`; the following `++` at bytes 3-4 must
         // not move the code pointer off the loop.
-        let program = build("[-]++", &Config::default()).unwrap();
+        let cfg = Config::default();
+        let program = peephole(crate::ir::lower::lower(
+            crate::ir::parse::parse("[-]++").unwrap(),
+            &cfg,
+        ));
         assert_eq!(program.len(), 1);
         assert_eq!(program[0].src, 0);
+    }
+
+    #[test]
+    fn adjacent_out_consts_merge() {
+        let program = vec![op(Kind::OutConst(vec![1, 2])), op(Kind::OutConst(vec![3]))];
+        assert_eq!(
+            kinds(&peephole(program)),
+            vec![Kind::OutConst(vec![1, 2, 3])]
+        );
     }
 
     #[test]
@@ -249,7 +284,11 @@ mod tests {
         assert_eq!(passes(OptLevel::O0).names().count(), 0);
         assert_eq!(
             passes(OptLevel::O1).names().collect::<Vec<_>>(),
-            ["peephole"]
+            ["peephole", "fold"]
+        );
+        assert_eq!(
+            passes(OptLevel::O2).names().collect::<Vec<_>>(),
+            ["peephole", "fold"]
         );
     }
 
