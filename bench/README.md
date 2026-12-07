@@ -21,8 +21,7 @@ timing, not for CI.
 compile-only by the harness. `examples/lostkingdom.bf` is an interactive text
 adventure: it compiles, but it is not part of any batch benchmark.
 
-The cross-reference benchmark (`make bench-speed` / `make bench-size`) uses
-larger programs — `mandelbrot`, `dbfi`, `factor`, `hanoi`, `long` and awib's own
+The cross-reference benchmark (`make bench`) uses larger programs — `mandelbrot`, `dbfi`, `factor`, `hanoi`, `long` and awib's own
 92 KB output — fetched from pinned repositories instead of vendored here. See
 [`refs/README.md`](refs/README.md).
 

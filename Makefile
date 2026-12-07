@@ -1,6 +1,6 @@
 BINARY := BrainFuck
 SOURCES := $(shell find src -name '*.rs') Cargo.toml
-REPEAT ?= 3
+REPEAT ?= 1
 
 all: $(BINARY)
 
@@ -27,18 +27,19 @@ torture: $(BINARY)
 fuzz: $(BINARY)
 	python3 tools/fuzz.py --cases 500
 
+# Speed, size and compile-time tables against awib, Tritium, bf-llvm and
+# esotope. One run collects all three; results are cached for the same compiler
+# binary and machine, so a rerun is instant.
 bench: $(BINARY)
+	python3 bench/refs/standouts.py --mode bench --table all --repeat $(REPEAT)
+
+bench-speed bench-size: bench
+
+# The local corpus in bench/ (compile time, size, run time, output hash).
+bench-corpus: $(BINARY)
 	python3 tools/bench.py
 
-# Runtime against awib and Tritium, best per row highlighted.
-bench-speed: $(BINARY)
-	python3 bench/refs/standouts.py --mode bench --table speed --repeat $(REPEAT)
-
-# Generated binary sizes for the same corpus.
-bench-size: $(BINARY)
-	python3 bench/refs/standouts.py --mode bench --table size --repeat 1
-
-# Build (if needed) and print the pinned awib and Tritium binaries.
+# Build (if needed) and print the pinned reference binaries.
 refs:
 	python3 bench/refs/standouts.py --mode paths
 
@@ -60,4 +61,4 @@ clean:
 	rm -f $(BINARY)
 	cargo clean
 
-.PHONY: all test conformance standouts torture fuzz bench bench-speed bench-size refs bench-record bench-list bench-report bench-refs clean
+.PHONY: all test conformance standouts torture fuzz bench bench-speed bench-size bench-corpus refs bench-record bench-list bench-report bench-refs clean

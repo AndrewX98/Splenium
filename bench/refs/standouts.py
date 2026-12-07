@@ -32,8 +32,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
+import platform
 import shutil
 import statistics
 import subprocess
@@ -109,7 +111,12 @@ def ensure_repo(name: str, work: Path) -> Path:
         checked(["git", "clone", "-q", url, str(source)])
     if run(["git", "-C", str(source), "cat-file", "-e", f"{commit}^{{commit}}"]).returncode != 0:
         checked(["git", "-C", str(source), "fetch", "-q", "origin"])
-    checked(["git", "-C", str(source), "checkout", "-q", "-f", commit])
+    head = run(["git", "-C", str(source), "rev-parse", "HEAD"])
+    if head.returncode != 0 or head.stdout.decode().strip() != commit:
+        # Only touch the checkout when it is actually on the wrong commit.
+        # An unconditional `checkout -f` rewrites mtimes and invalidates every
+        # cached measurement even though the content is identical.
+        checked(["git", "-C", str(source), "checkout", "-q", "-f", commit])
     return source
 
 
@@ -135,6 +142,83 @@ def build_tritium(source: Path, build: Path) -> Path:
         build.mkdir(parents=True, exist_ok=True)
         shutil.copy2(built, binary)
     return binary
+
+
+def _load_compare():
+    """Import the sibling `compare.py` without requiring a package layout."""
+    spec = importlib.util.spec_from_file_location("brainfuck_compare", HERE / "compare.py")
+    if spec is None or spec.loader is None:
+        die("could not load bench/refs/compare.py")
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses (used by compare.py) resolve their module through sys.modules.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+COMPARE = _load_compare()
+
+
+def build_bf_llvm_ref(work: Path, provided: str | None) -> Path:
+    if provided:
+        binary = Path(provided).resolve()
+        if not binary.is_file():
+            die(f"--bf-llvm not found: {binary}")
+        return binary
+    source = COMPARE.ensure_repo("bf-llvm", work)
+    return COMPARE.build_bf_llvm(source, work / "build" / "bf-llvm", False)
+
+
+def build_esotope_ref(work: Path, provided: str | None) -> Path:
+    if provided:
+        binary = Path(provided).resolve()
+        if not binary.is_file():
+            die(f"--esotope not found: {binary}")
+        return binary
+    source = COMPARE.ensure_repo("esotope", work)
+    staged = work / "build" / "esotope-bfc"
+    if staged.is_file():
+        return staged
+    built = source / "target" / "release" / "esotope-bfc"
+    if built.is_file():
+        # Reuse the existing build. Running `cargo build` on every benchmark
+        # blocks on the global cargo lock after an interrupted build, which can
+        # stall the whole run indefinitely.
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built, staged)
+        return staged
+    binary = COMPARE.build_esotope(source)
+    shutil.copy2(binary, staged)
+    return staged
+
+
+def compile_bf_llvm_limited(
+    bf: Path, source: Path, out_dir: Path, name: str, timeout: float
+) -> Path:
+    ll = out_dir / f"{name}.ll"
+    exe = out_dir / f"{name}.bfllvm"
+    result = run([str(bf), str(source), "-o", str(ll)], timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip())
+    result = run(["clang", "-O3", "-w", str(ll), "-o", str(exe)], timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip())
+    return exe
+
+
+def compile_esotope_limited(
+    eso: Path, source: Path, out_dir: Path, name: str, timeout: float
+) -> Path:
+    c_file = out_dir / f"{name}.esotope.c"
+    exe = out_dir / f"{name}.esotope"
+    result = run([str(eso), str(source)], timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip())
+    c_file.write_bytes(result.stdout)
+    result = run(["clang", "-O3", "-w", str(c_file), "-o", str(exe)], timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip())
+    return exe
 
 
 # --- conformance -----------------------------------------------------------
@@ -384,9 +468,96 @@ def median_run(command: list[str], stdin: bytes, repeat: int, timeout: float) ->
     }
 
 
-def run_bench(ours: Path, awib: Path | None, tritium: Path | None, repeat: int, timeout: float) -> bool:
+def cached(path: Path, deps: list[Path]) -> bool:
+    """Whether `path` exists and is newer than every dependency."""
+    if not path.is_file():
+        return False
+    stamp = path.stat().st_mtime
+    return all(dep.is_file() and dep.stat().st_mtime <= stamp for dep in deps)
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def machine_id() -> str:
+    model = "unknown"
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.lower().startswith("model name"):
+                    model = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    return f"{platform.system()}|{platform.machine()}|{os.cpu_count()}|{model}"
+
+
+def dependencies(paths: list[Path]) -> dict[str, str]:
+    return {str(path.resolve()): file_sha256(path) for path in paths if path.is_file()}
+
+
+def row_ok(row: dict) -> bool:
+    if row.get("-O2 check") == "MISMATCH" or row.get("expected check") == "MISMATCH":
+        return False
+    return isinstance(row.get("ours"), (int, float)) and isinstance(
+        row.get("ours -O2"), (int, float)
+    )
+
+
+def progress(case: str, step: str, detail: str = "") -> None:
+    suffix = f": {detail}" if detail else ""
+    print(f"standouts: {case}: {step}{suffix}", file=sys.stderr, flush=True)
+
+
+def previous_compile_times(
+    cache: dict, name: str, machine: str, compiler_sha: str, deps: dict
+) -> dict:
+    """Compile times are a property of the artifact, not of the run repeat."""
+    source_key = next((path for path in deps if path.endswith(".bf") or path.endswith(".b")), None)
+    for key, entry in cache.items():
+        if (
+            key.split("|", 1)[0] == name
+            and isinstance(entry, dict)
+            and entry.get("machine") == machine
+            and entry.get("compiler") == compiler_sha
+            and (source_key is None or entry.get("deps", {}).get(source_key) == deps.get(source_key))
+        ):
+            row = entry.get("row", {})
+            return {key: value for key, value in row.items() if key.endswith("compile ms")}
+    return {}
+
+
+def load_cache(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def run_bench(
+    ours: Path,
+    awib: Path | None,
+    tritium: Path | None,
+    bf_llvm: Path | None,
+    esotope: Path | None,
+    repeat: int,
+    timeout: float,
+    compile_timeout: float,
+    reference_timeout: float,
+    rebuild: bool = False,
+) -> bool:
     work = HERE / ".work" / "bench"
     work.mkdir(parents=True, exist_ok=True)
+    cache_path = work / "cache.json"
+    cache = {} if rebuild else load_cache(cache_path)
+    machine = machine_id()
+    compiler_sha = file_sha256(ours)
     rows = []
     ok = True
 
@@ -395,69 +566,200 @@ def run_bench(ours: Path, awib: Path | None, tritium: Path | None, repeat: int, 
         if not source.is_file():
             print(f"standouts: skipping {name} (missing {source})", file=sys.stderr)
             continue
+        stdin_path = source.with_suffix(".in")
+        if not stdin_path.is_file():
+            stdin_path = Path(str(source) + ".in")
         if stdin is None:
-            stdin_path = source.with_suffix(".in")
-            if not stdin_path.is_file():
-                stdin_path = Path(str(source) + ".in")
             stdin = stdin_path.read_bytes() if stdin_path.is_file() else b""
+        expected_path = Path(str(source) + ".out")
+
+        dep_paths = [ours, source]
+        for reference in (tritium, awib, bf_llvm, esotope):
+            if reference is not None:
+                dep_paths.append(reference)
+        for extra in (stdin_path, expected_path):
+            if extra.is_file():
+                dep_paths.append(extra)
+        deps = dependencies(dep_paths)
+        key = f"{name}|v3"
+        entry = cache.get(key)
+        if (
+            not rebuild
+            and isinstance(entry, dict)
+            and entry.get("machine") == machine
+            and entry.get("compiler") == compiler_sha
+            and entry.get("deps") == deps
+        ):
+            rows.append(entry["row"])
+            ok &= bool(entry.get("ok", True))
+            progress(name, "cached", "same compiler and machine")
+            continue
+
+        previous = previous_compile_times(cache, name, machine, compiler_sha, deps)
         limit = min(case_timeout, timeout) if timeout else case_timeout
-        print(f"standouts: bench {name}", flush=True)
+        ref_limit = min(limit, reference_timeout) if reference_timeout else limit
+        started = time.perf_counter()
+        progress(name, "start")
         row: dict = {"case": name, "input": f"{len(stdin)} B"}
 
         for level, label in (("-O1", "ours"), ("-O2", "ours -O2")):
             exe = work / f"{name}{level}.ours"
-            start = time.perf_counter()
-            compiled = run([str(ours), f"@{source}", str(exe), level])
-            row[f"{label} compile ms"] = (time.perf_counter() - start) * 1000
-            if compiled.returncode != 0:
-                row[label] = "compile error"
-                ok = False
-                continue
+            if rebuild or not cached(exe, [source, ours]):
+                progress(name, label, "compiling")
+                start = time.perf_counter()
+                compiled = run([str(ours), f"@{source}", str(exe), level])
+                row[f"{label} compile ms"] = (time.perf_counter() - start) * 1000
+                progress(name, label, f"compiled in {row[f'{label} compile ms'] / 1000:.2f}s")
+                if compiled.returncode != 0:
+                    row[label] = "compile error"
+                    ok = False
+                    continue
+            else:
+                row[f"{label} compile ms"] = previous.get(f"{label} compile ms")
+                progress(name, label, "using cached binary")
+            progress(name, label, "running")
             try:
                 measured = median_run([str(exe)], stdin, repeat, limit)
-                row[label] = measured["ms"]
-                row[f"{label} size"] = exe.stat().st_size
-                row[f"{label} hash"] = measured.get("sha256", "")
             except subprocess.TimeoutExpired:
                 row[label] = f"timeout >{limit:g}s"
                 ok = False
+                continue
+            if "error" in measured:
+                row[label] = measured["error"]
+                ok = False
+            else:
+                row[label] = measured["ms"]
+                row[f"{label} size"] = exe.stat().st_size
+                row[f"{label} hash"] = measured.get("sha256", "")
+                progress(name, label, f"ran in {measured['ms']:.0f} ms")
 
         if tritium is not None:
+            progress(name, "Tritium", "running")
             try:
-                measured = median_run([str(tritium), "-b", "-z", str(source)], stdin, repeat, limit)
-                row["Tritium"] = measured["ms"]
-                row["Tritium hash"] = measured.get("sha256", "")
+                measured = median_run([str(tritium), "-b", "-z", str(source)], stdin, repeat, ref_limit)
             except subprocess.TimeoutExpired:
                 row["Tritium"] = f"timeout >{limit:g}s"
-                ok = False
+            else:
+                if "error" in measured:
+                    row["Tritium"] = measured["error"]
+                    row["Tritium check"] = "MISMATCH"
+                else:
+                    row["Tritium"] = measured["ms"]
+                    row["Tritium hash"] = measured.get("sha256", "")
+
+        if bf_llvm is not None:
+            try:
+                exe = work / f"{name}.bfllvm"
+                if rebuild or not cached(exe, [source, bf_llvm]):
+                    progress(name, "bf-llvm", "compiling")
+                    start = time.perf_counter()
+                    exe = compile_bf_llvm_limited(
+                        bf_llvm, source, work, name, compile_timeout
+                    )
+                    row["bf-llvm compile ms"] = (time.perf_counter() - start) * 1000
+                    progress(name, "bf-llvm", f"compiled in {row['bf-llvm compile ms'] / 1000:.2f}s")
+                else:
+                    row["bf-llvm compile ms"] = previous.get("bf-llvm compile ms")
+                    progress(name, "bf-llvm", "using cached binary")
+                progress(name, "bf-llvm", "running")
+                measured = median_run([str(exe)], stdin, repeat, ref_limit)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                row["bf-llvm"] = "error"
+                row["bf-llvm error"] = str(error)[:80]
+            else:
+                row["bf-llvm size"] = exe.stat().st_size
+                if "error" in measured:
+                    row["bf-llvm"] = measured["error"]
+                    row["bf-llvm check"] = "MISMATCH"
+                else:
+                    row["bf-llvm"] = measured["ms"]
+                    row["bf-llvm hash"] = measured.get("sha256", "")
+
+        if esotope is not None:
+            try:
+                exe = work / f"{name}.esotope"
+                if rebuild or not cached(exe, [source, esotope]):
+                    progress(name, "esotope", "compiling")
+                    start = time.perf_counter()
+                    exe = compile_esotope_limited(
+                        esotope, source, work, name, compile_timeout
+                    )
+                    row["esotope compile ms"] = (time.perf_counter() - start) * 1000
+                    progress(name, "esotope", f"compiled in {row['esotope compile ms'] / 1000:.2f}s")
+                else:
+                    row["esotope compile ms"] = previous.get("esotope compile ms")
+                    progress(name, "esotope", "using cached binary")
+                progress(name, "esotope", "running")
+                measured = median_run([str(exe)], stdin, repeat, ref_limit)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                row["esotope + cc"] = "error"
+                row["esotope + cc error"] = str(error)[:80]
+            else:
+                row["esotope size"] = exe.stat().st_size
+                if "error" in measured:
+                    row["esotope + cc"] = measured["error"]
+                    row["esotope + cc check"] = "MISMATCH"
+                else:
+                    row["esotope + cc"] = measured["ms"]
+                    row["esotope + cc hash"] = measured.get("sha256", "")
 
         if awib is not None:
             c_file = work / f"{name}.awib.c"
             awib_exe = work / f"{name}.awib"
             start = time.perf_counter()
-            generated = run([str(awib)], stdin=("@lang_c\n" + source.read_text(errors="replace")).encode())
-            if generated.returncode != 0 or not generated.stdout:
-                row["awib + cc"] = "compile error"
-                ok = False
+            awib_ok = True
+            awib_work = False
+            if rebuild or not cached(c_file, [source, awib]):
+                progress(name, "awib", "generating C")
+                generated = run(
+                    [str(awib)],
+                    stdin=("@lang_c\n" + source.read_text(errors="replace")).encode(),
+                )
+                if generated.returncode != 0 or not generated.stdout:
+                    row["awib + cc"] = "compile error"
+                    ok = False
+                    awib_ok = False
+                else:
+                    c_file.write_bytes(generated.stdout)
+                    c_file.touch()
+                    awib_exe.unlink(missing_ok=True)
+                    awib_work = True
+                    progress(name, "awib", f"generated C in {time.perf_counter() - start:.1f}s")
             else:
-                c_file.write_bytes(generated.stdout)
-                compiled = run(["clang", "-O3", "-w", str(c_file), "-o", str(awib_exe)])
-                row["awib compile ms"] = (time.perf_counter() - start) * 1000
+                progress(name, "awib", "using cached C")
+            if awib_ok and c_file.is_file():
+                if rebuild or not cached(awib_exe, [c_file]):
+                    progress(name, "awib", "compiling C")
+                    compiled = run(["clang", "-O3", "-w", str(c_file), "-o", str(awib_exe)])
+                    awib_work = True
+                    progress(name, "awib", f"compiled C in {time.perf_counter() - start:.1f}s")
+                else:
+                    compiled = subprocess.CompletedProcess([], 0, b"", b"")
+                    progress(name, "awib", "using cached binary")
+                row["awib compile ms"] = (
+                    (time.perf_counter() - start) * 1000
+                    if awib_work
+                    else previous.get("awib compile ms")
+                )
                 if compiled.returncode != 0:
                     detail = compiled.stderr.decode("utf-8", "replace").strip().splitlines()
                     row["awib + cc"] = detail[-1] if detail else "cc error"
                     ok = False
                 else:
+                    progress(name, "awib", "running")
                     try:
-                        measured = median_run([str(awib_exe)], stdin, repeat, limit)
-                        row["awib + cc"] = measured["ms"]
-                        row["awib size"] = awib_exe.stat().st_size
-                        row["awib hash"] = measured.get("sha256", "")
+                        measured = median_run([str(awib_exe)], stdin, repeat, ref_limit)
                     except subprocess.TimeoutExpired:
                         row["awib + cc"] = f"timeout >{limit:g}s"
-                        ok = False
+                    else:
+                        row["awib size"] = awib_exe.stat().st_size
+                        if "error" in measured:
+                            row["awib + cc"] = measured["error"]
+                            row["awib + cc check"] = "MISMATCH"
+                        else:
+                            row["awib + cc"] = measured["ms"]
+                            row["awib hash"] = measured.get("sha256", "")
 
-        expected_path = Path(str(source) + ".out")
         if expected_path.is_file():
             expected = expected_path.read_bytes()
             row["expected"] = len(expected)
@@ -471,24 +773,38 @@ def run_bench(ours: Path, awib: Path | None, tritium: Path | None, repeat: int, 
         if row.get("ours -O2 hash") and baseline and row["ours -O2 hash"] != baseline:
             row["-O2 check"] = "MISMATCH"
             ok = False
-        for engine in ("Tritium", "awib + cc"):
+        for engine in ("Tritium", "awib + cc", "bf-llvm", "esotope + cc"):
             digest = row.get(f"{engine} hash")
             if baseline and digest and digest != baseline:
                 row[f"{engine} check"] = "MISMATCH"
-                ok = False
 
+        case_ok = row_ok(row)
+        ok &= case_ok
+        cache[key] = {
+            "machine": machine,
+            "compiler": compiler_sha,
+            "deps": deps,
+            "row": row,
+            "ok": case_ok,
+        }
+        cache_path.write_text(json.dumps(cache))
+        progress(name, "done", f"{time.perf_counter() - started:.1f}s")
         rows.append(row)
 
     return rows, ok
 
 
 def format_ms(value) -> str:
+    if value is None:
+        return "—"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return str(value)
     return f"{value / 1000:.2f} s" if value >= 1000 else f"{value:.2f} ms"
 
 
 def format_size(value) -> str:
+    if value is None:
+        return "—"
     if isinstance(value, bool) or not isinstance(value, int):
         return str(value)
     return f"{value:,} B"
@@ -525,54 +841,122 @@ def table(headers: list[str], rows: list[list[str]], best: list[set[int]], color
         print("\n" + ("best in each row is green" if color else "* = best in each row"))
 
 
-def render_bench(rows: list[dict], mode: str, color: bool) -> None:
-    if mode == "speed":
-        fields = [
-            ("ours", "ours -O1"),
-            ("ours -O2", "ours -O2"),
-            ("Tritium", "Tritium"),
-            ("awib + cc", "awib+C"),
+def render_speed(rows: list[dict], color: bool) -> None:
+    fields = [
+        ("ours", "ours -O1"),
+        ("ours -O2", "ours -O2"),
+        ("Tritium", "Tritium"),
+        ("awib + cc", "awib+C"),
+        ("bf-llvm", "bf-llvm"),
+        ("esotope + cc", "esotope+C"),
+    ]
+    headers = ["case"] + [label for _, label in fields]
+    body = []
+    best = []
+    warned = False
+    for row in rows:
+        cells = [row["case"]]
+        for key, _ in fields:
+            cell = format_ms(row.get(key, "—"))
+            if key not in ("ours", "ours -O2") and row.get(f"{key} check") == "MISMATCH":
+                cell += "!"
+                warned = True
+            cells.append(cell)
+        body.append(cells)
+        keys = [key for key, _ in fields]
+        values = [row.get(key) for key in keys]
+        numeric = [
+            (value, index + 1)
+            for index, (key, value) in enumerate(zip(keys, values))
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and not (key not in ("ours", "ours -O2") and row.get(f"{key} check") == "MISMATCH")
         ]
-        headers = ["case"] + [label for _, label in fields]
-        body = []
-        best = []
-        for row in rows:
-            body.append([row["case"]] + [format_ms(row.get(key, "—")) for key, _ in fields])
-            values = [row.get(key) for key, _ in fields]
-            numeric = [
-                (value, index + 1)
-                for index, value in enumerate(values)
-                if isinstance(value, (int, float)) and not isinstance(value, bool)
-            ]
-            best.append({min(numeric)[1]} if numeric else set())
-        table(headers, body, best, color)
-        return
+        best.append({min(numeric)[1]} if numeric else set())
+    table(headers, body, best, color)
+    if warned:
+        print("! = output differed or the reference failed")
 
-    if mode == "size":
-        fields = [("ours size", "ours"), ("awib size", "awib+C")]
-        headers = ["case"] + [label for _, label in fields]
-        body = []
-        best = []
-        for row in rows:
-            body.append([row["case"]] + [format_size(row.get(key, "—")) for key, _ in fields])
-            values = [row.get(key) for key, _ in fields]
-            numeric = [
-                (value, index + 1)
-                for index, value in enumerate(values)
-                if isinstance(value, int) and not isinstance(value, bool)
-            ]
-            best.append({min(numeric)[1]} if numeric else set())
-        table(headers, body, best, color)
-        return
 
+def render_size(rows: list[dict], color: bool) -> None:
+    fields = [
+        ("ours size", "ours -O1"),
+        ("ours -O2 size", "ours -O2"),
+        ("awib size", "awib+C"),
+        ("bf-llvm size", "bf-llvm"),
+        ("esotope size", "esotope+C"),
+    ]
+    headers = ["case"] + [label for _, label in fields]
+    body = []
+    best = []
+    warned = False
+    check_key = {
+        "awib size": "awib + cc check",
+        "bf-llvm size": "bf-llvm check",
+        "esotope size": "esotope + cc check",
+    }
+    for row in rows:
+        cells = [row["case"]]
+        for key, _ in fields:
+            cell = format_size(row.get(key, "—"))
+            if row.get(check_key.get(key, "")) == "MISMATCH":
+                cell += "!"
+                warned = True
+            cells.append(cell)
+        body.append(cells)
+        keys = [key for key, _ in fields]
+        values = [row.get(key) for key in keys]
+        numeric = [
+            (value, index + 1)
+            for index, (key, value) in enumerate(zip(keys, values))
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and row.get(check_key.get(key, "")) != "MISMATCH"
+        ]
+        best.append({min(numeric)[1]} if numeric else set())
+    table(headers, body, best, color)
+    if warned:
+        print("! = output differed or the reference failed")
+
+
+def render_compile(rows: list[dict], color: bool) -> None:
+    fields = [
+        ("ours compile ms", "ours -O1"),
+        ("ours -O2 compile ms", "ours -O2"),
+        ("awib compile ms", "awib+C"),
+        ("bf-llvm compile ms", "bf-llvm"),
+        ("esotope compile ms", "esotope+C"),
+    ]
+    headers = ["case"] + [label for _, label in fields]
+    body = []
+    best = []
+    for row in rows:
+        body.append([row["case"]] + [format_ms(row.get(key)) for key, _ in fields])
+        values = [row.get(key) for key, _ in fields]
+        numeric = [
+            (value, index + 1)
+            for index, value in enumerate(values)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+        ]
+        best.append({min(numeric)[1]} if numeric else set())
+    table(headers, body, best, color)
+    print("Tritium is an interpreter, so it has no compile row.")
+
+
+def render_full(rows: list[dict], color: bool) -> None:
     headers = [
         "case",
         "ours -O1",
         "ours -O2",
         "Tritium",
         "awib+C",
-        "ours size",
+        "bf-llvm",
+        "esotope+C",
+        "ours -O1 size",
+        "ours -O2 size",
         "awib size",
+        "bf-llvm size",
+        "esotope size",
         "check",
     ]
     body = []
@@ -580,7 +964,14 @@ def render_bench(rows: list[dict], mode: str, color: bool) -> None:
     for row in rows:
         bad = [
             engine
-            for engine in ("expected", "-O2", "Tritium", "awib + cc")
+            for engine in (
+                "expected",
+                "-O2",
+                "Tritium",
+                "awib + cc",
+                "bf-llvm",
+                "esotope + cc",
+            )
             if row.get(f"{engine} check") == "MISMATCH"
         ]
         body.append(
@@ -590,19 +981,30 @@ def render_bench(rows: list[dict], mode: str, color: bool) -> None:
                 format_ms(row.get("ours -O2", "—")),
                 format_ms(row.get("Tritium", "—")),
                 format_ms(row.get("awib + cc", "—")),
+                format_ms(row.get("bf-llvm", "—")),
+                format_ms(row.get("esotope + cc", "—")),
                 format_size(row.get("ours size", "—")),
+                format_size(row.get("ours -O2 size", "—")),
                 format_size(row.get("awib size", "—")),
+                format_size(row.get("bf-llvm size", "—")),
+                format_size(row.get("esotope size", "—")),
                 "output mismatch: " + ", ".join(bad) if bad else "ok / n/a",
             ]
         )
         times = [
             (row.get(key), index)
-            for index, key in enumerate(("ours", "ours -O2", "Tritium", "awib + cc"), start=1)
+            for index, key in enumerate(
+                ("ours", "ours -O2", "Tritium", "awib + cc", "bf-llvm", "esotope + cc"),
+                start=1,
+            )
             if isinstance(row.get(key), (int, float)) and not isinstance(row.get(key), bool)
         ]
         sizes = [
             (row.get(key), index)
-            for index, key in enumerate(("ours size", "awib size"), start=5)
+            for index, key in enumerate(
+                ("ours size", "ours -O2 size", "awib size", "bf-llvm size", "esotope size"),
+                start=7,
+            )
             if isinstance(row.get(key), int) and not isinstance(row.get(key), bool)
         ]
         chosen = set()
@@ -612,6 +1014,19 @@ def render_bench(rows: list[dict], mode: str, color: bool) -> None:
             chosen.add(min(sizes)[1])
         best.append(chosen)
     table(headers, body, best, color)
+
+
+def render_bench(rows: list[dict], mode: str, color: bool) -> None:
+    if mode in ("all", "speed"):
+        render_speed(rows, color)
+    if mode in ("all", "size"):
+        print()
+        render_size(rows, color)
+    if mode in ("all", "compile"):
+        print()
+        render_compile(rows, color)
+    if mode == "full":
+        render_full(rows, color)
 
 
 def main() -> int:
@@ -627,12 +1042,31 @@ def main() -> int:
     parser.add_argument("--ours", default=str(ROOT / "target" / "release" / "BrainFuck"))
     parser.add_argument("--awib", default=None, help="existing awib binary")
     parser.add_argument("--tritium", default=None, help="existing Tritium bfi binary")
+    parser.add_argument("--bf-llvm", default=None, help="existing bf-llvm binary")
+    parser.add_argument("--esotope", default=None, help="existing esotope-bfc binary")
     parser.add_argument("--no-awib", action="store_true")
     parser.add_argument("--no-tritium", action="store_true")
+    parser.add_argument("--no-bf-llvm", action="store_true")
+    parser.add_argument("--no-esotope", action="store_true")
     parser.add_argument("--work", default=str(HERE / ".work"))
-    parser.add_argument("--table", choices=["full", "speed", "size"], default="full")
+    parser.add_argument(
+        "--table", choices=["all", "full", "speed", "size", "compile"], default="all"
+    )
     parser.add_argument("--color", choices=["auto", "always", "never"], default="auto")
-    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument(
+        "--compile-timeout",
+        type=float,
+        default=60.0,
+        help="per-reference compile cap (seconds)",
+    )
+    parser.add_argument(
+        "--reference-timeout",
+        type=float,
+        default=10.0,
+        help="per-reference run cap (seconds); references are informational",
+    )
+    parser.add_argument("--rebuild", action="store_true", help="ignore cached reference binaries")
     parser.add_argument("--timeout", type=float, default=0.0, help="per-program cap; 0 disables")
     parser.add_argument("--json", default=None)
     options = parser.parse_args()
@@ -663,11 +1097,21 @@ def main() -> int:
         else:
             tritium = build_tritium(ensure_repo("tritium", work), work / "build")
 
+    bf_llvm = None
+    esotope = None
+    if options.mode in ("bench", "all", "paths"):
+        if not options.no_bf_llvm:
+            bf_llvm = build_bf_llvm_ref(work, options.bf_llvm)
+        if not options.no_esotope:
+            esotope = build_esotope_ref(work, options.esotope)
+
     if options.mode == "paths":
-        print(f"awib:    {awib if awib else 'not built'}")
-        print(f"Tritium: {tritium if tritium else 'not built'}")
-        print(f"awib source:    {work / 'src' / 'awib'}")
-        print(f"Tritium source: {work / 'src' / 'tritium'}")
+        print(f"awib:     {awib if awib else 'not built'}")
+        print(f"Tritium:  {tritium if tritium else 'not built'}")
+        print(f"bf-llvm:  {bf_llvm if bf_llvm else 'not built'}")
+        print(f"esotope:  {esotope if esotope else 'not built'}")
+        for name in ("awib", "tritium", "bf-llvm", "esotope"):
+            print(f"{name + ' source:':<18} {work / 'src' / name}")
         return 0
 
     color = options.color == "always" or (options.color == "auto" and sys.stdout.isatty())
@@ -686,7 +1130,18 @@ def main() -> int:
         needed = {case[1] for case in BENCH_CASES if case[1] is not None}
         for repo in sorted(needed):
             ensure_repo(repo, work)
-        rows, bench_ok = run_bench(ours, awib, tritium, options.repeat, timeout)
+        rows, bench_ok = run_bench(
+            ours,
+            awib,
+            tritium,
+            bf_llvm,
+            esotope,
+            options.repeat,
+            timeout,
+            options.compile_timeout,
+            options.reference_timeout,
+            options.rebuild,
+        )
         ok &= bench_ok
         render_bench(rows, options.table, color)
 

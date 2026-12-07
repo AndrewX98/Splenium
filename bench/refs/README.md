@@ -21,10 +21,10 @@ make bench-refs
 python3 bench/refs/compare.py
 
 # awib + Tritium (network on first run)
-make bench-speed          # runtime table, best per row in green
-make bench-size           # generated binary sizes
-make standouts            # conformance + torture + full benchmark
-make refs                 # build and print the reference binaries
+make bench                # speed + size + compile time in one run
+make bench REPEAT=1       # quick sample
+make standouts            # conformance + torture + all benchmark tables
+make refs                 # build and print all reference binaries
 ```
 
 First run needs network access to clone the pinned repositories and builds
@@ -81,8 +81,10 @@ python3 bench/refs/standouts.py --mode bench --repeat 3
   directory. Tritium produces the reference output; malformed programs
   (unbalanced brackets) are expected to be rejected by this compiler.
 - `bench` runs `hello`, `sierpinski`, `mandelbrot`, `dbfi`, `factor`, `hanoi`,
-  `long`, `loop` and awib's own 92 KB output. Inputs and expected outputs come
-  from the pinned `matslina/bfoptimization` checkout.
+  `long`, `loop` and awib's own 92 KB output against awib, Tritium, bf-llvm and
+  esotope → C. Inputs and expected outputs come from the pinned
+  `matslina/bfoptimization` checkout. Pass `--no-bf-llvm` or `--no-esotope`
+  to skip a reference.
 
 ### Where the reference binaries are
 
@@ -93,6 +95,8 @@ third-party lives under the ignored `bench/refs/.work/`:
 |------|--------|--------|
 | awib | `bench/refs/.work/build/awib` | `bench/refs/.work/src/awib/` |
 | Tritium | `bench/refs/.work/build/bfi` | `bench/refs/.work/src/tritium/` |
+| bf-llvm | `bench/refs/.work/build/bf-llvm/bf` | `bench/refs/.work/src/bf-llvm/` |
+| esotope | `bench/refs/.work/src/esotope/target/release/esotope-bfc` | `bench/refs/.work/src/esotope/` |
 
 Use them directly:
 
@@ -109,19 +113,67 @@ Neither is committed; `make refs` is the supported way to obtain them.
 
 ### Example results
 
-Local run, `--repeat 1`, Ryzen 5 PRO 4650U, Clang 22:
+Local run, `--repeat 1`, Ryzen 5 PRO 4650U, Clang 22 / LLVM 22. Wall times
+move with the host; use the targets for a fresh comparison.
 
-| case | ours `-O1` | ours `-O2` | Tritium | awib + cc | ours size | awib size |
-|------|-----------:|-----------:|--------:|----------:|----------:|----------:|
-| `hello` | 0.47 ms | 0.39 ms | 1.89 ms | 1.33 ms | 776 B | 16,056 B |
-| `sierpinski` | 0.47 ms | 0.50 ms | 2.08 ms | 1.26 ms | 1,424 B | 16,064 B |
-| `mandelbrot` | 1.08 s | 1.08 s | **905 ms** | **743 ms** | 16,632 B | 32,448 B |
-| `dbfi` | **1.11 s** | 1.06 s | 2.19 s | 2.20 s | 3,216 B | 16,200 B |
-| `factor` | 461 ms | 450 ms | 438 ms | **239 ms** | 6,312 B | 20,248 B |
-| `hanoi` | 77 ms | **0.55 ms** | 40 ms | 1.56 ms | 60,312 B | 32,440 B |
-| `long` | 369 ms | **0.47 ms** | 18 ms | 30 ms | 1,304 B | 16,056 B |
-| `loop` | 374 ms | **0.51 ms** | 1.44 ms | 1.82 ms | 840 B | 15,832 B |
-| `awib-0.4` | **672 ms** | 674 ms | 680 ms | 820 ms | 164,536 B | 126,800 B |
+One `make bench` run prints all three tables; `bench-speed` and `bench-size` are
+aliases. Results are cached per compiler binary, source and machine, so a second
+run is instant. `--rebuild` ignores both the compiled artifacts and the result
+cache; `--reference-timeout` (default 10 s) caps a reference run, and
+`--compile-timeout` (default 60 s) caps a reference build.
+
+**Speed:**
+
+| case | ours `-O1` | ours `-O2` | Tritium | awib + cc | bf-llvm | esotope + cc |
+|------|-----------:|-----------:|--------:|----------:|--------:|-------------:|
+| `hello` | 0.44 ms | **0.41 ms** | 2.14 ms | 1.44 ms | 1.26 ms | 1.23 ms |
+| `sierpinski` | **0.52 ms** | 0.53 ms | 1.92 ms | 1.09 ms | 1.42 ms | 1.07 ms |
+| `mandelbrot` | 1.03 s | 1.03 s | 892 ms | **739 ms** | 1.24 s | exit -11 |
+| `dbfi` | **1.08 s** | 1.11 s | 2.08 s | 2.11 s | 2.23 s | exit -11 |
+| `factor` | 448 ms | 450 ms | 416 ms | **237 ms** | 334 ms | exit -11 |
+| `hanoi` | 77 ms | 1.60 ms | 40 ms | 1.49 ms | **1.00 ms** ! | error |
+| `long` | 360 ms | **0.54 ms** | 18 ms | 31 ms | 31 ms | 736 ms |
+| `loop` | 369 ms | **0.55 ms** | 1.86 ms | 1.76 ms | 0.95 ms | 1.18 ms |
+| `awib-0.4` | **666 ms** | 686 ms | 685 ms | 801 ms | exit -11 | error |
+
+**Size:**
+
+| case | ours | awib + cc | bf-llvm | esotope + cc |
+|------|-----:|----------:|--------:|-------------:|
+| `hello` | **776 B** | 16,056 B | 16,016 B | 16,040 B |
+| `sierpinski` | **1,424 B** | 16,064 B | 16,016 B | 16,088 B |
+| `mandelbrot` | 16,632 B | 32,448 B | 32,400 B | **15,872 B** ! |
+| `dbfi` | **3,216 B** | 16,200 B | 16,120 B | 16,152 B |
+| `factor` | **6,312 B** | 20,248 B | 20,168 B | 16,240 B |
+| `hanoi` | 60,312 B | **32,440 B** | 61,072 B | — |
+| `long` | **1,304 B** | 16,056 B | 16,016 B | 16,096 B |
+| `loop` | **840 B** | 15,832 B | 15,776 B | 15,800 B |
+| `awib-0.4` | 164,536 B | **126,800 B** | 147,192 B | — |
+
+`!` marks a reference whose output differs from ours, or whose binary is not a
+valid comparison. `bf-llvm` is nondeterministic on `hanoi` (it writes past its
+30,000-cell tape), and esotope → Clang segfaults on `mandelbrot`, `dbfi`,
+`factor` and `awib-0.4`.
+
+**Compile time:**
+
+| case | ours `-O1` | ours `-O2` | awib + cc | bf-llvm | esotope + cc |
+|------|-----------:|-----------:|----------:|--------:|-------------:|
+| `hello` | 12.5 ms | **10.5 ms** | 107 ms | 134 ms | 94 ms |
+| `sierpinski` | 10.1 ms | **9.7 ms** | 118 ms | 134 ms | 129 ms |
+| `mandelbrot` | **81 ms** | 10.0 s | 1.33 s | 1.57 s | 219 ms |
+| `dbfi` | 13.2 ms | **11.5 ms** | 150 ms | 175 ms | 107 ms |
+| `factor` | **14.0 ms** | 16.9 ms | 405 ms | 352 ms | 129 ms |
+| `hanoi` | **96 ms** | 612 ms | 4.39 s | 8.70 s | 277 ms |
+| `long` | **68 ms** | 5.37 s | 103 ms | 111 ms | 169 ms |
+| `loop` | **58 ms** | 2.32 s | 102 ms | 122 ms | 123 ms |
+| `awib-0.4` | **84 ms** | 86 ms | 33.5 s | 25.8 s | — |
+
+`Tritium` is an interpreter, so it has no compile row. `ours -O2` pays for the
+whole-program fold budget on programs it cannot fold (`mandelbrot`, `long`,
+`loop`); `-O1` is the fast default. Run
+`python3 bench/refs/standouts.py --mode bench --table all --rebuild` once to
+measure every entry again; afterwards the numbers are cached with the artifacts.
 
 What the numbers say:
 
@@ -129,14 +181,17 @@ What the numbers say:
 - awib (constant-time copy/multiply loops) and Tritium (JIT + loop
   classification) beat this compiler on `mandelbrot` and `factor` at `-O1`.
   Those are loop-analysis gaps, not codegen gaps.
-- This compiler is consistently 10–20× smaller because it is freestanding;
-  awib and bf-llvm binaries start at ~16 KB before printing anything.
+- esotope produces the smallest `mandelbrot` binary, but it crashes there; its
+  C backend is not a usable baseline for that program.
+- This compiler is consistently 10–20× smaller than the compiled alternatives
+  because it is freestanding; most of their binaries start at ~16 KB before
+  printing anything.
 - Tritium output is byte-identical on every terminating program in the torture
   corpus except `cells100k.b`, which needs more than this compiler's documented
   65,536 cells. Two intentionally malformed programs are rejected instead of
   run, which is the correct behaviour for this compiler.
 
-## Example run (bf-llvm and esotope)
+## Example run (`compare.py` only)
 
 One local run (`--repeat 3`, Ryzen 5 PRO 4650U, Linux, Clang 22 / LLVM 22).
 Numbers move with the host; use the script for a fresh comparison.
