@@ -197,6 +197,16 @@ const ALIAS_DIAG: &str = "brainfuck: no aliased tape for MulAdd\n";
 /// where the prelude starts to repay itself.
 const MUL_ADD_ALIAS_THRESHOLD: usize = 40;
 
+/// Largest IR for which deferred pointer folding is enabled.
+///
+/// Folding removes `addw`s but makes cell accesses address `rbx + deferred`,
+/// which is a microarchitectural win on small, pointer-heavy programs and a
+/// loss on large ones: `awib-0.4` has ~15k ops and gets ~9% slower despite its
+/// smaller code, while `factor` (~810 ops) and `mandelbrot` (~2.3k ops) both
+/// improve. On top of that, folded displacements are not worth any risk for
+/// big programs. The cutoff is the same 4,096-op size budget used elsewhere.
+const FOLD_MAX_OPS: usize = 4096;
+
 /// Total number of `MulAdd` target stores in the program, nested loops
 /// included.
 ///
@@ -274,8 +284,13 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
     // Folding pointer moves into cell displacements is only safe when every
     // wrapped offset is a legal displacement into the four-copy alias, which
     // rules out tracing (it clobbers `r9`) and every tape that is not the full
-    // 65,536 cells. It rides on the same `MulAdd` gate as the alias.
-    let fold = cfg.trace.is_none() && tape_alias && cfg.semantics.tape_mask() == 0xFFFF;
+    // 65,536 cells. It rides on the same `MulAdd` gate as the alias, and only
+    // pays off for programs small enough to keep the folded instruction stream
+    // in the front end (see [`FOLD_MAX_OPS`]).
+    let fold = cfg.trace.is_none()
+        && tape_alias
+        && cfg.semantics.tape_mask() == 0xFFFF
+        && crate::ir::count(module.ops) <= FOLD_MAX_OPS;
 
     let mut emitter = Generator {
         asm: prelude(uses_out, uses_in, tape_base, tape_alias),
@@ -1782,5 +1797,34 @@ mod tests {
         let traced = asm_ops(&ops, &trace_cfg());
         assert!(traced.contains("addw\t$1, %bx"), "{traced}");
         assert!(traced.contains("movb\t$1, tape(%rbx)"), "{traced}");
+    }
+
+    #[test]
+    fn folding_is_gated_to_small_programs() {
+        // A small aliased program still folds: the three +5 moves collapse
+        // into a single +15 flush.
+        let mut folds = alias_mul_add(vec![(1, 1)]);
+        for _ in 0..3 {
+            folds.push(ir::Op::new(Kind::Move(5), 0));
+        }
+        folds.push(ir::Op::new(Kind::Move(200), 0));
+        assert!(crate::ir::count(&folds) <= FOLD_MAX_OPS);
+        let asm = asm_ops(&folds, &Config::default());
+        assert!(asm.contains("addw\t$15, %bx"), "{asm}");
+        assert!(!asm.contains("addw\t$5, %bx"), "{asm}");
+
+        // Over the cap: still aliased, but every move is emitted directly and
+        // no deferred displacement reaches a cell access.
+        let mut large = alias_mul_add(vec![(1, 1)]);
+        for _ in 0..FOLD_MAX_OPS {
+            large.push(ir::Op::new(Kind::Move(1), 0));
+        }
+        assert!(crate::ir::count(&large) > FOLD_MAX_OPS);
+        let asm = asm_ops(&large, &Config::default());
+        assert_eq!(asm.matches("addw\t$1, %bx").count(), FOLD_MAX_OPS, "{asm}");
+        assert!(!asm.contains("addw\t$4096, %bx"), "{asm}");
+        // The aliased MulAdd keeps canonical displacements when folding is off.
+        assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"), "{asm}");
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"), "{asm}");
     }
 }
