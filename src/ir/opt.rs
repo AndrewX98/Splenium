@@ -429,7 +429,8 @@ impl Abstract {
                             }
                         }
                         Some(control) => {
-                            if let Some(flat) = self.try_fold(body, control.value, op.src) {
+                            let folded = self.try_fold(body, control.value, op.src, in_body);
+                            if let Some(flat) = folded {
                                 if in_body {
                                     log.record(control);
                                 }
@@ -461,7 +462,11 @@ impl Abstract {
 
     /// Try to replace a loop with a known, non-zero control value by the
     /// straight-line body of all its iterations.
-    fn try_fold(&self, body: &[Op], control: u8, src: u32) -> Option<Vec<Op>> {
+    ///
+    /// `speculative` is true while walking the body of an enclosing loop that
+    /// may itself fold. Such inner folds are not emitted on their own, so the
+    /// profitability gate waits for the enclosing fold instead.
+    fn try_fold(&self, body: &[Op], control: u8, src: u32, speculative: bool) -> Option<Vec<Op>> {
         if control == 0 {
             return None;
         }
@@ -490,7 +495,7 @@ impl Abstract {
             }
         }
 
-        summarize(&flat, control, self.tape, src)
+        summarize(&flat, control, self.tape, src, body.len(), !speculative)
     }
 }
 
@@ -549,9 +554,35 @@ enum Effect {
     Const(u8),
 }
 
+/// Smallest trip count that pays for replacing a loop with its summary.
+///
+/// Folding a loop saves `t * body_ops` dynamic ops but changes the layout of
+/// the surrounding code. Measured at `-O1` on the merged build:
+///
+/// * `awib-0.4` had exactly one fold, `[---->+<]` at source 58,586 with
+///   `t = 10`, a 4-op body and a 4-op summary. It cost about 200 ms: the
+///   folded code shifts a hot outer loop, and the dynamic win does not
+///   compensate. (Disabling just this fold: 924 ms -> 661 ms.)
+/// * `hanoi` folds `t = 200` loops and goes from 81 ms to 0.4 ms.
+/// * `loop` folds `t = 100` loops and goes from 371 ms to 0.4 ms.
+///
+/// So 100 is the smallest observed trip count that pays for the layout change.
+/// Shorter folds are rejected unless their flat form is strictly smaller than
+/// the loop body, in which case the code shrinks and the trade-off is safe.
+/// The gate only applies to folds that become emitted code; a speculative
+/// inner fold is judged together with the enclosing loop that emits it.
+const MIN_TRIP: i64 = 100;
+
 /// Turn a flat, pointer-neutral body into the straight-line code for all `t`
 /// iterations of a loop whose entry control value is `control`.
-fn summarize(flat: &[Op], control: u8, tape: i64, src: u32) -> Option<Vec<Op>> {
+fn summarize(
+    flat: &[Op],
+    control: u8,
+    tape: i64,
+    src: u32,
+    body_ops: usize,
+    enforce_profitability: bool,
+) -> Option<Vec<Op>> {
     let mut cur = 0i64;
     let mut step = 0i64;
     let mut effects: Vec<(i64, Effect)> = Vec::new();
@@ -642,6 +673,13 @@ fn summarize(flat: &[Op], control: u8, tape: i64, src: u32) -> Option<Vec<Op>> {
     }
     // A terminating loop always leaves its control cell at zero.
     out.push(Op::new(Kind::Clear, src));
+
+    // Short folds are only worthwhile when they shrink the code: a loop with a
+    // large body but a small flat summary. Otherwise the layout change costs
+    // more than the few iterations saved; see MIN_TRIP.
+    if enforce_profitability && t < MIN_TRIP && out.len() >= body_ops {
+        return None;
+    }
     Some(out)
 }
 
@@ -736,29 +774,58 @@ mod tests {
     }
 
     #[test]
-    fn folds_a_known_trip_even_step_loop() {
-        // Entry 4 and a step of -2: the loop runs exactly twice, adding 2 to
-        // the neighbouring cell.
-        let folded = const_trip("++++[>+<--]");
+    fn folds_a_high_trip_even_step_loop() {
+        // Entry 200 and a step of -2: the loop runs exactly 100 times, adding
+        // 100 to the neighbouring cell. This is the `loop` benchmark shape.
+        let source = format!("{}[>+<--]", "+".repeat(200));
+        let folded = const_trip(&source);
         assert_eq!(
             kinds(&folded),
             vec![
-                Kind::Add(4),
+                Kind::Add(200),
                 Kind::Move(1),
-                Kind::Add(2),
+                Kind::Add(100),
                 Kind::Move(65535),
                 Kind::Clear,
             ]
         );
 
         // Every emitted op points at the `[` of the folded loop.
-        assert!(folded.iter().skip(1).all(|op| op.src == 4));
+        assert!(folded.iter().skip(1).all(|op| op.src == 200));
 
         let mut cells = vec![0u8; 65_536];
         let mut ptr = 0;
         execute(&folded, &mut cells, &mut ptr);
-        assert_eq!((cells[0], cells[1]), (0, 2));
+        assert_eq!((cells[0], cells[1]), (0, 100));
         assert_eq!(ptr, 0, "the summary returns to the control cell");
+    }
+
+    #[test]
+    fn keeps_a_small_trip_loop_when_the_summary_is_not_smaller() {
+        // Entry 4, step -2: the loop runs twice. The 4-op summary is not
+        // smaller than the 4-op body, and measurements show such short folds
+        // cost more in code layout than they save, so it must stay a loop.
+        let before = lowered_kinds("++++[>+<--]");
+        let after = const_trip_kinds("++++[>+<--]");
+        assert_eq!(after, before);
+        assert!(after.iter().any(|kind| matches!(kind, Kind::Loop(_))));
+
+        let mut cells = vec![0u8; 65_536];
+        let mut ptr = 0;
+        execute(&const_trip("++++[>+<--]"), &mut cells, &mut ptr);
+        assert_eq!((cells[0], cells[1]), (0, 2), "the loop still runs twice");
+    }
+
+    #[test]
+    fn keeps_a_small_trip_loop_whose_summary_is_larger() {
+        // The outer loop runs twice, but its summary has to touch two cells:
+        // a 6-op flat form replaces a 5-op body. Folding shortens neither the
+        // code nor the layout, so the loop must stay. The inner loop is folded
+        // speculatively first, then the outer gate rejects the result.
+        let before = lowered_kinds("++++[>++[>+<--]<--]");
+        let after = const_trip_kinds("++++[>++[>+<--]<--]");
+        assert_eq!(after, before);
+        assert!(after.iter().any(|kind| matches!(kind, Kind::Loop(_))));
     }
 
     #[test]
@@ -782,8 +849,9 @@ mod tests {
     fn folds_a_nested_loop_that_re_establishes_its_control() {
         // The outer body clears cell 1 and sets it to 2 through `++` before
         // the inner even-step loop, so the inner trip count is the same every
-        // iteration and the whole nest folds.
-        let folded = const_trip_kinds("+++[->[-]++[>+<--]<]");
+        // iteration. The outer trip count (200) pays for the whole nest.
+        let source = format!("{}[->[-]++[>+<--]<]", "+".repeat(200));
+        let folded = const_trip_kinds(&source);
         assert!(
             !folded.iter().any(|kind| matches!(kind, Kind::Loop(_))),
             "expected a straight-line summary, got {folded:?}"
@@ -791,17 +859,20 @@ mod tests {
 
         let mut cells = vec![0u8; 65_536];
         let mut ptr = 0;
-        execute(&const_trip("+++[->[-]++[>+<--]<]"), &mut cells, &mut ptr);
-        assert_eq!((cells[0], cells[1], cells[2]), (0, 0, 3));
+        let source = format!("{}[->[-]++[>+<--]<]", "+".repeat(200));
+        execute(&const_trip(&source), &mut cells, &mut ptr);
+        assert_eq!((cells[0], cells[1], cells[2]), (0, 0, 200));
     }
 
     #[test]
     fn keeps_a_nested_loop_whose_control_drifts() {
         // Cell 1 starts at 0, so the first inner iteration is skipped; `++`
-        // afterwards leaves 2, so the second outer iteration runs it once. The
-        // inner trip count is not invariant, and the outer loop must stay.
-        let before = lowered_kinds("+++[->[>+<--]++<]");
-        let after = const_trip_kinds("+++[->[>+<--]++<]");
+        // afterwards leaves 2, so later outer iterations run it once. The
+        // inner trip count is not invariant, so the outer loop must stay even
+        // though its own trip count (200) would pass the profitability gate.
+        let source = format!("{}[->[>+<--]++<]", "+".repeat(200));
+        let before = lowered_kinds(&source);
+        let after = const_trip_kinds(&source);
         assert_eq!(after, before);
         assert!(after.iter().any(|kind| matches!(kind, Kind::Loop(_))));
     }

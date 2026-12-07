@@ -236,6 +236,9 @@ fn const_trip_shapes_match_the_interpreter_at_every_level() {
             _ => format!("{n}[->++[>+<--]<]>.>."),
         });
     }
+    // High-trip shapes that the profitability gate must still fold.
+    programs.push(format!("{}[>+<--].>.", "+".repeat(200)));
+    programs.push(format!("{}[->[-]++[>+<--]<].>.>.", "+".repeat(200)));
 
     let mut compared = 0;
     for (index, program) in programs.iter().enumerate() {
