@@ -184,6 +184,7 @@ src/
 tests/
   common/mod.rs    shared helpers: scratch dirs, compile-and-run wrapper, timeouts
   cli.rs           end-to-end: compile a program, run it, compare exact bytes
+  conformance.rs   fixed semantic suite: -O0/-O1/-O2 must agree byte for byte
   differential.rs  compile random programs, compare against the reference interpreter
 
 tools/
@@ -304,10 +305,25 @@ How the suite is put together, from cheapest to most convincing:
    of the library but shares no code with the parser, lowering or back end, so
    the two sides are genuinely independent implementations of the same
    documented semantics.
-4. **Longer fuzzing** with `python3 tools/fuzz.py --cases 500 --seed 7` uses a
+4. **Conformance tests** in `tests/conformance.rs` are the fixed semantic
+   suite. Each case has an output derived by hand from the contract in
+   [Program semantics](#program-semantics), is also replayed through the
+   reference interpreter, and is compiled at `-O0`, `-O1` and `-O2`; all three
+   binaries must produce the same bytes. It covers wrapping arithmetic, nested
+   loops, EOF = 0, comments, tape wraparound (including a 16-cell tape) and
+   bulk output. Run just this suite with `make conformance`.
+5. **External cross-checks** with `make standouts` build
+   [awib](https://github.com/matslina/awib) and
+   [Tritium](https://github.com/rdebath/Brainfuck) at pinned commits, replay the
+   conformance cases through both, and run the local corpus against them.
+   `make torture` goes further: it runs Daniel Cristofani's test programs from
+   Tritium's `testing/` directory and requires byte-identical output. Third-party
+   sources live in the ignored `bench/refs/.work/`; see
+   [bench/refs/README.md](bench/refs/README.md).
+6. **Longer fuzzing** with `python3 tools/fuzz.py --cases 500 --seed 7` uses a
    second, independent interpreter and larger corpora.
 
-`make test` runs 1–3; the compiled programs get a watchdog in `tests/common`
+`make test` runs 1–4; the compiled programs get a watchdog in `tests/common`
 because a non-terminating Brainfuck program is legitimate, not a failure. CI
 runs formatting, clippy, the test suite and a fuzz smoke test (including a
 small-tape run that exercises wrapped loop bodies) on every push.

@@ -7,6 +7,8 @@ the same programs through them and through this compiler:
 |-----------|------------|
 | [`bf-llvm`](https://github.com/mrjameshamilton/bf-llvm) | a real LLVM IR backend with clear-loop and run-merging optimizations |
 | [`esotope-bfc`](https://github.com/lifthrasiir/esotope-bfc) → C → `clang -O3` | the classic "most optimizing" Brainfuck compiler, using LLVM as the C backend |
+| [`awib`](https://github.com/matslina/awib) | an optimizing compiler written *in* Brainfuck; this harness uses its `lang_c` backend |
+| [`Tritium`](https://github.com/rdebath/Brainfuck) | the JIT interpreter often cited as the fastest way to run Brainfuck |
 
 The point is not to crown a winner. It is to show where this compiler's direct
 x86-64 backend is competitive and where a mature optimizing backend wins.
@@ -54,7 +56,58 @@ works and outputs match. `--strict` makes reference failures fail the run.
 Programs and reference compilers are fetched at pinned commits; no third-party
 code is committed. `bench/refs/.work/` is ignored.
 
-## Example run
+## Conformance and torture
+
+`standouts.py` is a second harness for the two references that are most useful
+for checking *correctness* rather than just speed:
+
+```sh
+make standouts                # conformance + torture + benchmark
+python3 bench/refs/standouts.py --mode conformance
+python3 bench/refs/standouts.py --mode torture --timeout 10
+python3 bench/refs/standouts.py --mode bench --repeat 3
+```
+
+- `conformance` replays the fixed cases from `tests/conformance.rs` through this
+  compiler at `-O0`/`-O1`, through Tritium (`-b -z`: 8-bit cells, `,` = 0 at
+  EOF) and through awib → C → `cc -O2`. All four must agree byte for byte.
+- `torture` runs Daniel Cristofani's programs from Tritium's `testing/`
+  directory. Tritium produces the reference output; malformed programs
+  (unbalanced brackets) are expected to be rejected by this compiler.
+- `bench` runs `hello`, `sierpinski`, `mandelbrot`, `dbfi`, `factor`, `hanoi`,
+  `long`, `loop` and awib's own 92 KB output. Inputs and expected outputs come
+  from the pinned `matslina/bfoptimization` checkout.
+
+### Example results
+
+Local run, `--repeat 1`, Ryzen 5 PRO 4650U, Clang 22:
+
+| case | ours `-O1` | ours `-O2` | Tritium | awib + cc | ours size | awib size |
+|------|-----------:|-----------:|--------:|----------:|----------:|----------:|
+| `hello` | 0.47 ms | 0.39 ms | 1.89 ms | 1.33 ms | 776 B | 16,056 B |
+| `sierpinski` | 0.47 ms | 0.50 ms | 2.08 ms | 1.26 ms | 1,424 B | 16,064 B |
+| `mandelbrot` | 1.08 s | 1.08 s | **905 ms** | **743 ms** | 16,632 B | 32,448 B |
+| `dbfi` | **1.11 s** | 1.06 s | 2.19 s | 2.20 s | 3,216 B | 16,200 B |
+| `factor` | 461 ms | 450 ms | 438 ms | **239 ms** | 6,312 B | 20,248 B |
+| `hanoi` | 77 ms | **0.55 ms** | 40 ms | 1.56 ms | 60,312 B | 32,440 B |
+| `long` | 369 ms | **0.47 ms** | 18 ms | 30 ms | 1,304 B | 16,056 B |
+| `loop` | 374 ms | **0.51 ms** | 1.44 ms | 1.82 ms | 840 B | 15,832 B |
+| `awib-0.4` | **672 ms** | 674 ms | 680 ms | 820 ms | 164,536 B | 126,800 B |
+
+What the numbers say:
+
+- `-O2` whole-program folding wins decisively on input-independent programs.
+- awib (constant-time copy/multiply loops) and Tritium (JIT + loop
+  classification) beat this compiler on `mandelbrot` and `factor` at `-O1`.
+  Those are loop-analysis gaps, not codegen gaps.
+- This compiler is consistently 10–20× smaller because it is freestanding;
+  awib and bf-llvm binaries start at ~16 KB before printing anything.
+- Tritium output is byte-identical on every terminating program in the torture
+  corpus except `cells100k.b`, which needs more than this compiler's documented
+  65,536 cells. Two intentionally malformed programs are rejected instead of
+  run, which is the correct behaviour for this compiler.
+
+## Example run (bf-llvm and esotope)
 
 One local run (`--repeat 3`, Ryzen 5 PRO 4650U, Linux, Clang 22 / LLVM 22).
 Numbers move with the host; use the script for a fresh comparison.
@@ -101,8 +154,10 @@ Numbers move with the host; use the script for a fresh comparison.
 |------|------------|--------|
 | bf-llvm | `mrjameshamilton/bf-llvm` | `a5eac469f3c267c9e18ad42a9c7592f81417a15f` |
 | esotope-bfc | `lifthrasiir/esotope-bfc` | `94d21e577adf0a546949a707d82eb902a104f527` |
+| awib | `matslina/awib` | `f9f43a0092b6c4ba77c6d2d9e21db3b3b37cd706` |
+| Tritium | `rdebath/Brainfuck` | `525d346c006ea30dfc847ae3b32ed44d44fa9925` |
 | programs | `pablojorge/brainfuck` | `153924714ae5e569ec39dcf0c0a5b5ae33600cc6` |
-| long.b / hanoi.b | `matslina/bfoptimization` | `8322b6828c727f305577649ce0aa48cd3ac7e57f` |
+| long.b / hanoi.b / dbfi.b / factor.b | `matslina/bfoptimization` | `8322b6828c727f305577649ce0aa48cd3ac7e57f` |
 
 The script patches `bf-llvm`'s `CMakeLists.txt` in its local clone to link the
 aggregate `LLVM` library, because some distributions ship one shared

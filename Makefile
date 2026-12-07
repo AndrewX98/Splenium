@@ -10,7 +10,18 @@ $(BINARY): $(SOURCES)
 	ln -sf target/release/$(BINARY) $@
 
 test:
-	cargo test --release
+	cargo test --release --tests
+
+# The fixed semantic suite (documented contract, all optimization levels).
+conformance:
+	cargo test --release --test conformance
+
+# Cross-check and benchmark against awib and Tritium (network on first run).
+standouts: $(BINARY)
+	python3 bench/refs/standouts.py --mode all
+
+torture: $(BINARY)
+	python3 bench/refs/standouts.py --mode torture
 
 fuzz: $(BINARY)
 	python3 tools/fuzz.py --cases 500
@@ -36,4 +47,4 @@ clean:
 	rm -f $(BINARY)
 	cargo clean
 
-.PHONY: all test fuzz bench bench-record bench-list bench-report bench-refs clean
+.PHONY: all test conformance standouts torture fuzz bench bench-record bench-list bench-report bench-refs clean
