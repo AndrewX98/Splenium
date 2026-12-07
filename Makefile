@@ -33,7 +33,16 @@ fuzz: $(BINARY)
 bench: $(BINARY)
 	python3 bench/refs/standouts.py --mode bench --table all --repeat $(REPEAT)
 
-bench-speed bench-size: bench
+# Each target prints one table, but the measurement pass is shared and cached,
+# so switching between them does not recompile or re-run anything.
+bench-speed: $(BINARY)
+	python3 bench/refs/standouts.py --mode bench --table speed --repeat $(REPEAT)
+
+bench-size: $(BINARY)
+	python3 bench/refs/standouts.py --mode bench --table size --repeat $(REPEAT)
+
+bench-compile: $(BINARY)
+	python3 bench/refs/standouts.py --mode bench --table compile --repeat $(REPEAT)
 
 # The local corpus in bench/ (compile time, size, run time, output hash).
 bench-corpus: $(BINARY)
@@ -61,4 +70,4 @@ clean:
 	rm -f $(BINARY)
 	cargo clean
 
-.PHONY: all test conformance standouts torture fuzz bench bench-speed bench-size bench-corpus refs bench-record bench-list bench-report bench-refs clean
+.PHONY: all test conformance standouts torture fuzz bench bench-speed bench-size bench-compile bench-corpus refs bench-record bench-list bench-report bench-refs clean

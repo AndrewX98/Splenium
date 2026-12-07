@@ -21,8 +21,10 @@ make bench-refs
 python3 bench/refs/compare.py
 
 # awib + Tritium (network on first run)
-make bench                # speed + size + compile time in one run
-make bench REPEAT=1       # quick sample
+make bench                # all three tables
+make bench-speed          # speed only
+make bench-size           # size only
+make bench-compile        # compile time only
 make standouts            # conformance + torture + all benchmark tables
 make refs                 # build and print all reference binaries
 ```
@@ -116,9 +118,10 @@ Neither is committed; `make refs` is the supported way to obtain them.
 Local run, `--repeat 1`, Ryzen 5 PRO 4650U, Clang 22 / LLVM 22. Wall times
 move with the host; use the targets for a fresh comparison.
 
-One `make bench` run prints all three tables; `bench-speed` and `bench-size` are
-aliases. Results are cached per compiler binary, source and machine, so a second
-run is instant. `--rebuild` ignores both the compiled artifacts and the result
+One measurement pass fills all three tables; `bench-speed`, `bench-size` and
+`bench-compile` only choose which table to print. Results are cached per
+compiler binary, source and machine, so switching targets does not recompile or
+re-run anything. `--rebuild` ignores both the compiled artifacts and the result
 cache; `--reference-timeout` (default 10 s) caps a reference run, and
 `--compile-timeout` (default 60 s) caps a reference build.
 
