@@ -15,8 +15,9 @@
 //!
 //! Guards, all checked while running:
 //!
-//! * a step budget (one per executed op and per loop test),
-//! * a wall-clock deadline,
+//! * a step budget (one per executed op and per loop test), the deterministic
+//!   primary guard,
+//! * a wall-clock deadline that only rescues a pathologically slow host,
 //! * a cap on the number of output bytes.
 //!
 //! A program that is still running when any guard fires is left byte-for-byte
@@ -33,13 +34,18 @@ use crate::config::{Config, OptLevel};
 /// work on programs that cannot be folded to roughly 50 ms. Expensive
 /// whole-program proofs belong to `-O2`.
 const O1_STEPS: u64 = 10_000_000;
-/// Steps allowed under `-O2`: large enough to finish computations like the
-/// `loop` benchmark (~5×10⁸ executed ops) at the cost of a slower compile.
+/// Steps allowed under `-O2`: large enough to finish computations like
+/// `mandelbrot` (2.58×10⁹ executed ops) at the cost of a slower compile.
 const O2_STEPS: u64 = 3_000_000_000;
-/// Wall-clock ceilings. The step budget is the primary guard; the deadline only
-/// rescues a slow host from an otherwise bounded but expensive program.
+/// Wall-clock ceilings. The step budget is the deterministic guard; the deadline
+/// only rescues a slow host from an otherwise bounded but expensive program.
+///
+/// `-O2` therefore gets 30 s: the full `mandelbrot` proof is ~2.58×10⁹ steps,
+/// around 11 s even at ~2.3×10⁸ steps/s, so the step budget decides whether a
+/// proof completes and the deadline is only a backstop for an unusually slow
+/// host.
 const O1_DEADLINE: Duration = Duration::from_secs(5);
-const O2_DEADLINE: Duration = Duration::from_secs(10);
+const O2_DEADLINE: Duration = Duration::from_secs(30);
 /// Never materialise more constant output than this. A program that prints more
 /// than the cap is left as executable code.
 const OUTPUT_CAP: usize = 16 * 1024 * 1024;
@@ -339,6 +345,67 @@ mod tests {
         // pass must return the original program, not a partial result.
         let folded = Fold::with_budget(16, Duration::from_secs(1)).run(program.clone(), &cfg);
         assert_eq!(kinds(&folded), kinds(&program));
+    }
+
+    /// A terminating program that needs ~13M ticks: more than `O1_STEPS` but far
+    /// below `O2_STEPS`. Three nested counters (200 × 160 × 200) make the cost
+    /// predictable, and the trailing `A` gives the fold an output byte.
+    fn proof_longer_than_o1() -> Vec<Op> {
+        use crate::ir::op;
+        let decrement = || op(Kind::Add(255)); // wrapping -1
+        let inner = vec![op(Kind::Loop(vec![decrement()]))];
+        let mut middle_body = vec![op(Kind::Move(1)), op(Kind::Set(200))];
+        middle_body.extend(inner);
+        middle_body.push(op(Kind::Move(65535))); // back to the middle counter
+        middle_body.push(decrement());
+        let mut outer_body = vec![op(Kind::Move(1)), op(Kind::Set(160))];
+        outer_body.push(op(Kind::Loop(middle_body)));
+        outer_body.push(op(Kind::Move(65535))); // back to the outer counter
+        outer_body.push(decrement());
+        vec![
+            op(Kind::Set(200)),
+            op(Kind::Loop(outer_body)),
+            op(Kind::Set(b'A')),
+            op(Kind::Out),
+        ]
+    }
+
+    #[test]
+    fn a_proof_over_the_o1_budget_folds_at_o2() {
+        let program = proof_longer_than_o1();
+        let o1 = Config {
+            opt_level: OptLevel::O1,
+            ..Config::default()
+        };
+        let o2 = Config {
+            opt_level: OptLevel::O2,
+            ..Config::default()
+        };
+
+        // Isolate the step budget from the clock: the proof is rejected by
+        // `O1_STEPS`, not by the deadline.
+        let folded =
+            Fold::with_budget(O1_STEPS, Duration::from_secs(60)).run(program.clone(), &o1);
+        assert_eq!(
+            kinds(&folded),
+            kinds(&program),
+            "the O1 step budget must not prove a ~13M-step program"
+        );
+
+        let folded = Fold::default().run(program, &o2);
+        assert_eq!(kinds(&folded), vec![Kind::OutConst(vec![b'A'])]);
+    }
+
+    #[test]
+    fn o2_deadline_leaves_headroom_for_the_full_proof() {
+        // `mandelbrot` needs ~2.58e9 steps and ~11 s on the reference host, so
+        // the step budget must be what stops a proof, with the deadline well
+        // above the time the budget actually takes.
+        assert!(O2_STEPS > O1_STEPS);
+        assert!(
+            O2_DEADLINE >= Duration::from_secs(30),
+            "the O2 deadline must not pre-empt a proof that fits the step budget"
+        );
     }
 
     #[test]
