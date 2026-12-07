@@ -36,7 +36,10 @@ impl Backend for X86_64 {
         Toolchain {
             assemble: Tool {
                 program: "as",
-                flags: &["--64"],
+                // `-mx86-used-note=no` keeps `as` from adding a
+                // `.note.gnu.property` section, which costs 248 bytes in every
+                // output and is never read.
+                flags: &["--64", "-mx86-used-note=no"],
             },
             link: Tool {
                 program: "ld",

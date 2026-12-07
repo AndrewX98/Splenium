@@ -67,8 +67,94 @@ fn link_atomic(tool: &Tool, object: &Path, out: &Path) -> Result<()> {
     temps.track(temporary.clone());
 
     run(tool, object, &temporary)?;
+    trim_section_headers(&temporary)?;
     make_executable(&temporary)?;
     rename(&temporary, out)
+}
+
+/// Drop the ELF64 section-header table, which the kernel loader never reads.
+///
+/// `ld -s --nmagic` still leaves `e_shoff`, `e_shnum`, `e_shstrndx` and the
+/// `.shstrtab` bytes in the file. Zeroing the header fields and truncating
+/// after the last `PT_LOAD` segment removes them without changing a single
+/// loaded byte. Anything that is not a little-endian ELF64 with a loadable
+/// segment (an archive, a script, a foreign object) is left untouched.
+#[cfg(unix)]
+fn trim_section_headers(path: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let io = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io)?;
+
+    let mut header = [0u8; 64];
+    file.read_exact_at(&mut header, 0).map_err(io)?;
+
+    // ELF magic, ELFCLASS64, ELFDATA2LSB.
+    if header[0..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+        return Ok(());
+    }
+
+    let u16_at = |offset: usize| u16::from_le_bytes([header[offset], header[offset + 1]]);
+    let u64_at = |offset: usize| {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&header[offset..offset + 8]);
+        u64::from_le_bytes(bytes)
+    };
+
+    let e_phoff = u64_at(0x20);
+    let e_phentsize = usize::from(u16_at(0x36));
+    let e_phnum = usize::from(u16_at(0x38));
+
+    // A program header is 56 bytes in ELF64; `p_filesz` ends at 40, so anything
+    // smaller can not be a usable header table.
+    if e_phentsize < 40 {
+        return Ok(());
+    }
+
+    let mut end: Option<u64> = None;
+    let mut program_header = vec![0u8; e_phentsize];
+    for index in 0..e_phnum {
+        let offset = e_phoff + (index as u64) * (e_phentsize as u64);
+        file.read_exact_at(&mut program_header, offset)
+            .map_err(io)?;
+
+        let p_type = u32::from_le_bytes(program_header[0..4].try_into().unwrap());
+        if p_type != 1 {
+            // PT_LOAD only.
+            continue;
+        }
+
+        let p_offset = u64::from_le_bytes(program_header[8..16].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(program_header[32..40].try_into().unwrap());
+        if let Some(segment_end) = p_offset.checked_add(p_filesz) {
+            end = Some(end.map_or(segment_end, |current| current.max(segment_end)));
+        }
+    }
+
+    let Some(end) = end else {
+        return Ok(());
+    };
+
+    // e_shoff (8 bytes at 0x28), e_shnum (2 at 0x3c), e_shstrndx (2 at 0x3e).
+    file.write_all_at(&[0u8; 8], 0x28).map_err(io)?;
+    file.write_all_at(&[0u8; 4], 0x3c).map_err(io)?;
+    file.set_len(end).map_err(io)?;
+    Ok(())
+}
+
+/// Non-Unix hosts have no `read_exact_at`/`write_all_at` and never run `ld`,
+/// so leave the file alone.
+#[cfg(not(unix))]
+fn trim_section_headers(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Write `bytes` to a sibling temporary file, then rename it over `out`.
@@ -309,6 +395,87 @@ mod tests {
             assert_ne!(mode & 0o111, 0, "binary output must be executable");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trimming_drops_the_section_table_and_the_bytes_after_it() {
+        let dir = scratch("trim-fixture");
+        let path = dir.join("fixture");
+
+        // A 64-byte ELF64 header, one 56-byte PT_LOAD program header covering
+        // bytes 0..120, then dummy section-table bytes that should disappear.
+        let mut elf = vec![0u8; 300];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[0x28..0x30].copy_from_slice(&200u64.to_le_bytes()); // e_shoff
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        elf[0x3c..0x3e].copy_from_slice(&2u16.to_le_bytes()); // e_shnum
+        elf[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[64 + 8..64 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        elf[64 + 32..64 + 40].copy_from_slice(&120u64.to_le_bytes()); // p_filesz
+
+        fs::write(&path, &elf).unwrap();
+        trim_section_headers(&path).unwrap();
+
+        let trimmed = fs::read(&path).unwrap();
+        assert_eq!(trimmed.len(), 120, "file ends after the last PT_LOAD byte");
+        assert_eq!(trimmed[0x28..0x30], [0u8; 8], "e_shoff is cleared");
+        assert_eq!(trimmed[0x3c..0x3e], [0u8; 2], "e_shnum is cleared");
+        assert_eq!(trimmed[0x3e..0x40], [0u8; 2], "e_shstrndx is cleared");
+        assert_eq!(
+            &trimmed[..0x28],
+            &elf[..0x28],
+            "header before e_shoff is intact"
+        );
+        assert_eq!(
+            &trimmed[0x30..0x3c],
+            &elf[0x30..0x3c],
+            "program-header fields are intact"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_output_has_no_section_headers_and_still_runs() {
+        if !tools_available() {
+            eprintln!("skipping: `as`/`ld` not found");
+            return;
+        }
+
+        let dir = scratch("trim-linked");
+        let out = dir.join("prog");
+        let request = crate::pipeline::Request {
+            source: "+.".to_owned(),
+            config: crate::config::Config::default(),
+            out: out.clone(),
+            keep_asm: false,
+        };
+        crate::pipeline::compile(&request).expect("compile a tiny program");
+
+        let elf = fs::read(&out).unwrap();
+        assert_eq!(elf[0x3c..0x3e], [0u8; 2], "e_shnum is zero");
+        assert_eq!(elf[0x28..0x30], [0u8; 8], "e_shoff is zero");
+        assert_eq!(elf[0x3e..0x40], [0u8; 2], "e_shstrndx is zero");
+
+        let result = Command::new(&out).output().expect("run compiled program");
+        assert!(result.status.success(), "program exited with {result:?}");
+        assert_eq!(result.stdout, [1], "`+.` writes one byte of value 1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tools_available() -> bool {
+        ["as", "ld"].iter().all(|tool| {
+            Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
     }
 
     fn leftovers(dir: &Path, keep: &[&str]) -> Vec<String> {
