@@ -344,29 +344,49 @@ fn keeps_the_assembly_on_request() {
 }
 
 #[test]
-fn full_tape_muladd_uses_displaced_stores_and_narrow_tape_masks() {
+fn muladd_alias_is_gated_by_target_count() {
     if !toolchain_available() {
         eprintln!("skipping: `as`/`ld` not found");
         return;
     }
     let dir = Scratch::new("muladd_tape_alias");
     // The input keeps `-O1` from folding the program, so the copy loop becomes
-    // a real `MulAdd`.
-    let program = "<,[>+<-]>.";
+    // a real `MulAdd`. One target is below the alias threshold.
+    let small = "<,[>+<-]>.";
 
-    compile_with(&dir, "full", program, &["-O1", "-S"]);
-    let full = std::fs::read_to_string(dir.join("full.s")).expect("full assembly");
-    assert!(full.contains("addb\t%cl, 1(%rbx,%r9)"), "{full}");
-    assert!(!full.contains("movl\t%ebx, %edx"), "{full}");
-    assert!(!full.contains("addw\t$1, %dx"), "{full}");
+    compile_with(&dir, "small", small, &["-O1", "-S"]);
+    let asm = std::fs::read_to_string(dir.join("small.s")).expect("small assembly");
+    assert!(asm.contains("movl\t%ebx, %edx"), "{asm}");
+    assert!(asm.contains("addw\t$1, %dx"), "{asm}");
+    assert!(!asm.contains(".Ltape_name"), "{asm}");
+
+    // Enough targets repay the alias prelude. Build a loop whose body writes
+    // to many consecutive cells and returns to the control cell.
+    let mut body = String::from("-");
+    for _ in 0..64 {
+        body.push_str(">+");
+    }
+    for _ in 0..64 {
+        body.push('<');
+    }
+    let large = format!(",[{}]>.", body);
+
+    compile_with(&dir, "large", &large, &["-O1", "-S"]);
+    let asm = std::fs::read_to_string(dir.join("large.s")).expect("large assembly");
+    assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"), "{asm}");
+    assert!(!asm.contains("movl\t%ebx, %edx"), "{asm}");
+    assert!(asm.contains(".Ltape_name"), "{asm}");
 
     // A narrow tape cannot use the four-way alias; it keeps the mask and the
-    // per-target pointer copy.
-    compile_with(&dir, "narrow", program, &["-O1", "--tape-cells=16", "-S"]);
+    // per-target pointer copy even when the target count is high.
+    compile_with(&dir, "narrow", &large, &["-O1", "--tape-cells=16", "-S"]);
     let narrow = std::fs::read_to_string(dir.join("narrow.s")).expect("narrow assembly");
     assert!(narrow.contains("leal\t1(%rbx), %edx"), "{narrow}");
     assert!(narrow.contains("andl\t$15, %edx"), "{narrow}");
-    assert!(narrow.contains("addb\t%cl, (%rdx,%r9)"), "{narrow}");
+    assert!(
+        narrow.contains("addb\t%cl, (%rdx,%r9)") || narrow.contains("addb\t%al, (%rdx,%r9)"),
+        "{narrow}"
+    );
     assert!(!narrow.contains(".Ltape_name"), "{narrow}");
 }
 
