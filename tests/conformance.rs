@@ -137,6 +137,26 @@ fn cases() -> Vec<Case> {
         vec![0],
     ));
     cases.push(Case::new("deeply_nested_fold", "+++[[[-]]].", b"", vec![0]));
+    // Constant-trip folding: an even control step lowering leaves alone, but
+    // whose entry value makes the trip count exact.
+    cases.push(Case::new(
+        "const_trip_even_step_loop",
+        "++++[>+<--].>.",
+        b"",
+        vec![0, 2],
+    ));
+    cases.push(Case::new(
+        "const_trip_zero_entry_loop_is_skipped",
+        "[>+<--]+++++++++.",
+        b"",
+        vec![9],
+    ));
+    cases.push(Case::new(
+        "const_trip_nested_control_re_established",
+        "+++[->[-]++[>+<--]<].>.>.",
+        b"",
+        vec![0, 0, 3],
+    ));
 
     // --- input -----------------------------------------------------------
     cases.push(Case::new("echo_one_byte", ",.", b"A", b"A".to_vec()));
