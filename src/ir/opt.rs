@@ -9,6 +9,8 @@
 //! offset of the earlier one, so the `-g` code pointer points at the first
 //! command that contributed to it.
 
+use std::collections::HashMap;
+
 use super::fold::Fold;
 use super::{Kind, Op};
 use crate::config::{Config, OptLevel};
@@ -53,9 +55,15 @@ pub fn passes(level: OptLevel) -> PassManager {
         OptLevel::O0 => PassManager::new(Vec::new()),
         // Folding runs last: it consumes the fused, peepholed stream and, when
         // it proves the whole program, replaces it with a constant blob.
-        OptLevel::O1 | OptLevel::O2 => {
-            PassManager::new(vec![Box::new(Peephole), Box::new(Fold::default())])
-        }
+        // Constant-trip folding sits between two peepholes: the first exposes
+        // stores the pass can use as control values, the second cleans up the
+        // straight-line code it emits.
+        OptLevel::O1 | OptLevel::O2 => PassManager::new(vec![
+            Box::new(Peephole),
+            Box::new(ConstTrip),
+            Box::new(Peephole),
+            Box::new(Fold::default()),
+        ]),
     }
 }
 
@@ -195,6 +203,479 @@ fn drop_dead_tail(out: &mut Vec<Op>) {
     }
 }
 
+/// Fold loops whose entry control value is statically known.
+///
+/// Lowering already folds loops whose control step is odd, because then the
+/// loop runs `-v * k^-1 (mod 256)` times. This pass is the generalization for
+/// loops lowering leaves alone: it tracks the tape abstractly from the
+/// zero-initialised start of the program, so it knows the control value at a
+/// loop's entry even when the step is even. It then proves a constant trip
+/// count and replaces the whole loop with straight-line writes.
+///
+/// The state is a sparse "known value per cell" map: a value is either a
+/// definite constant plus its provenance, or unknown. The pass is deliberately
+/// all-or-nothing per loop: anything it can not prove about a body (I/O, a
+/// multiply-add, a scan, a pointer that does not return) leaves the loop in
+/// place.
+///
+/// A loop is only summarised when its body flattens to `Add`/`Move`/`Set`/
+/// `Clear`, returns the pointer to its start, and only ever *adds* to its
+/// control cell. Nested loops are folded speculatively from the first outer
+/// iteration's values, so their trip counts must repeat in every later
+/// iteration. Values written by `Set`/`Clear`/`MulAdd` inside the body are
+/// "stable" and satisfy that by construction; for anything inherited or built
+/// with `Add` the pass walks a second iteration and rejects the summary unless
+/// it produces a structurally identical body. That comparison is a proof, not
+/// a spot check: if the flattened body is the same for two consecutive
+/// iterations, the per-iteration transfer at every folded loop is a fixed
+/// affine map, so a trip count that repeated once repeats forever.
+pub struct ConstTrip;
+
+impl Pass for ConstTrip {
+    fn name(&self) -> &'static str {
+        "const-trip"
+    }
+
+    fn run(&self, program: Vec<Op>, cfg: &Config) -> Vec<Op> {
+        // Folding erases the ops the tracer maps back to source commands, so
+        // leave the program alone when tracing.
+        if cfg.trace.is_some() {
+            return program;
+        }
+        let mut state = Abstract::new(i64::from(cfg.semantics.tape_cells));
+        let mut log = WalkLog::default();
+        state.walk(&program, false, &mut log)
+    }
+}
+
+/// A cell value the abstract state can see, plus where it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KnownCell {
+    value: u8,
+    /// Whether this value was definitely established by `Set`, `Clear` or
+    /// `MulAdd` inside the body iteration currently being walked. A stable
+    /// value is the same at the same point of every iteration; an inherited or
+    /// derived one may drift.
+    stable: bool,
+}
+
+/// Sparse abstract tape state, relative to a frame whose pointer position is
+/// `cur`. Cells not in `cells` hold `base`.
+#[derive(Clone)]
+struct Abstract {
+    tape: i64,
+    cur: i64,
+    base: Option<KnownCell>,
+    cells: HashMap<i64, Option<KnownCell>>,
+}
+
+impl Abstract {
+    /// The tape is zero-initialised, but those zeros are *inherited*: a loop
+    /// nested in a body may only rely on them once the body re-establishes
+    /// them.
+    fn new(tape: i64) -> Self {
+        Self {
+            tape,
+            cur: 0,
+            base: Some(KnownCell {
+                value: 0,
+                stable: false,
+            }),
+            cells: HashMap::new(),
+        }
+    }
+
+    fn norm(&self, offset: i64) -> i64 {
+        offset.rem_euclid(self.tape)
+    }
+
+    fn get(&self, offset: i64) -> Option<KnownCell> {
+        match self.cells.get(&self.norm(offset)) {
+            Some(value) => *value,
+            None => self.base,
+        }
+    }
+
+    fn set(&mut self, offset: i64, value: Option<KnownCell>) {
+        let key = self.norm(offset);
+        if value == self.base {
+            self.cells.remove(&key);
+        } else {
+            self.cells.insert(key, value);
+        }
+    }
+
+    /// Everything is unknown, so start a fresh relative frame at offset 0.
+    fn reset_unknown(&mut self) {
+        self.base = None;
+        self.cells.clear();
+        self.cur = 0;
+    }
+
+    /// Values in scope when a body starts are inherited from before it; only
+    /// an operation inside the body can make them repeat every iteration.
+    fn begin_body(&mut self) {
+        if let Some(cell) = &mut self.base {
+            cell.stable = false;
+        }
+        for value in self.cells.values_mut() {
+            if let Some(cell) = value {
+                cell.stable = false;
+            }
+        }
+    }
+
+    /// Rewrite `ops`, updating the abstract state as if they execute once.
+    ///
+    /// With `in_body`, loop decisions are logged so the caller can check that
+    /// the body repeats; see [`Abstract::try_fold`].
+    fn walk(&mut self, ops: &[Op], in_body: bool, log: &mut WalkLog) -> Vec<Op> {
+        let mut out = Vec::with_capacity(ops.len());
+
+        for op in ops {
+            match &op.kind {
+                Kind::Add(delta) => {
+                    let current = self.cur;
+                    let updated = self.get(current).map(|cell| KnownCell {
+                        value: cell.value.wrapping_add(*delta),
+                        stable: cell.stable,
+                    });
+                    self.set(current, updated);
+                    out.push(op.clone());
+                }
+                Kind::Set(value) => {
+                    let current = self.cur;
+                    self.set(
+                        current,
+                        Some(KnownCell {
+                            value: *value,
+                            stable: true,
+                        }),
+                    );
+                    out.push(op.clone());
+                }
+                Kind::Clear => {
+                    let current = self.cur;
+                    self.set(
+                        current,
+                        Some(KnownCell {
+                            value: 0,
+                            stable: true,
+                        }),
+                    );
+                    out.push(op.clone());
+                }
+                Kind::MulAdd(targets) => {
+                    let control = self.cur;
+                    match self.get(control) {
+                        Some(known) => {
+                            for (offset, factor) in targets {
+                                if *factor == 0 {
+                                    continue;
+                                }
+                                let target = control + i64::from(*offset);
+                                let updated = self.get(target).map(|cell| KnownCell {
+                                    value: cell
+                                        .value
+                                        .wrapping_add(known.value.wrapping_mul(*factor)),
+                                    // The result is a constant only if both the
+                                    // source and the target already were.
+                                    stable: cell.stable && known.stable,
+                                });
+                                self.set(target, updated);
+                            }
+                        }
+                        None => {
+                            for (offset, _) in targets {
+                                self.set(control + i64::from(*offset), None);
+                            }
+                        }
+                    }
+                    // The control cell is always zeroed, even if a target
+                    // aliased it.
+                    self.set(
+                        control,
+                        Some(KnownCell {
+                            value: 0,
+                            stable: true,
+                        }),
+                    );
+                    out.push(op.clone());
+                }
+                Kind::Move(delta) => {
+                    self.cur += i64::from(*delta);
+                    out.push(op.clone());
+                }
+                Kind::Out | Kind::OutConst(_) => out.push(op.clone()),
+                Kind::In => {
+                    let current = self.cur;
+                    self.set(current, None);
+                    out.push(op.clone());
+                }
+                Kind::Scan { .. } => {
+                    // The scan leaves the pointer at an unknown cell. Start a
+                    // fresh frame relative to wherever it stopped.
+                    self.reset_unknown();
+                    out.push(op.clone());
+                }
+                Kind::Loop(body) => {
+                    let start = self.cur;
+                    match self.get(start) {
+                        Some(control) if control.value == 0 => {
+                            // The loop never runs: drop it without rewriting
+                            // the body.
+                            if in_body {
+                                log.record(control);
+                            }
+                        }
+                        Some(control) => {
+                            if let Some(flat) = self.try_fold(body, control.value, op.src) {
+                                if in_body {
+                                    log.record(control);
+                                }
+                                let emitted = self.walk(&flat, in_body, log);
+                                out.extend(emitted);
+                            } else {
+                                self.keep_loop(body, op.src, &mut out);
+                            }
+                        }
+                        None => self.keep_loop(body, op.src, &mut out),
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Emit a loop we could not summarise, with its body optimized in a fresh
+    /// relative frame. Only constants re-established inside the body may be
+    /// used there, never facts from the enclosing frame.
+    fn keep_loop(&mut self, body: &[Op], src: u32, out: &mut Vec<Op>) {
+        self.reset_unknown();
+        let mut log = WalkLog::default();
+        let rewritten = self.walk(body, false, &mut log);
+        out.push(Op::new(Kind::Loop(rewritten), src));
+        self.reset_unknown();
+    }
+
+    /// Try to replace a loop with a known, non-zero control value by the
+    /// straight-line body of all its iterations.
+    fn try_fold(&self, body: &[Op], control: u8, src: u32) -> Option<Vec<Op>> {
+        if control == 0 {
+            return None;
+        }
+
+        // First iteration, from the loop's entry state.
+        let mut first = self.clone();
+        first.begin_body();
+        let mut log = WalkLog::default();
+        let flat = first.walk(body, true, &mut log);
+
+        if !is_flat(&flat) || net_displacement(&flat, self.tape) != 0 {
+            return None;
+        }
+
+        if log.used_derived {
+            // Some nested loop was folded from a value that was not
+            // re-established inside the body. Walk one more iteration from the
+            // state the first one produced; if the flattened body is identical
+            // then every such value repeats (see the type-level docs).
+            let mut second = first.clone();
+            second.begin_body();
+            let mut second_log = WalkLog::default();
+            let flat_again = second.walk(body, true, &mut second_log);
+            if !same_ops(&flat, &flat_again) {
+                return None;
+            }
+        }
+
+        summarize(&flat, control, self.tape, src)
+    }
+}
+
+/// Provenance log for one speculative body walk.
+#[derive(Default)]
+struct WalkLog {
+    /// Set when a nested loop decision used a value that was not stable at
+    /// that point.
+    used_derived: bool,
+}
+
+impl WalkLog {
+    fn record(&mut self, control: KnownCell) {
+        if !control.stable {
+            self.used_derived = true;
+        }
+    }
+}
+
+/// Whether `ops` only contain the operations a loop summary can reason about.
+fn is_flat(ops: &[Op]) -> bool {
+    ops.iter().all(|op| {
+        matches!(
+            &op.kind,
+            Kind::Add(_) | Kind::Move(_) | Kind::Set(_) | Kind::Clear
+        )
+    })
+}
+
+/// Net pointer movement of a flat body, wrapped onto the tape.
+fn net_displacement(ops: &[Op], tape: i64) -> i64 {
+    let mut cur = 0i64;
+    for op in ops {
+        if let Kind::Move(delta) = &op.kind {
+            cur += i64::from(*delta);
+        }
+    }
+    cur.rem_euclid(tape)
+}
+
+/// Structural comparison of two flattened bodies. Source offsets are ignored.
+fn same_ops(left: &[Op], right: &[Op]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.kind == right.kind)
+}
+
+/// The final effect on one non-control cell across a whole loop.
+enum Effect {
+    /// `total` added on every iteration, so the final delta is `t * total`.
+    Add(i64),
+    /// The cell was overwritten by `Set`/`Clear`, so its final value is this
+    /// constant regardless of the trip count.
+    Const(u8),
+}
+
+/// Turn a flat, pointer-neutral body into the straight-line code for all `t`
+/// iterations of a loop whose entry control value is `control`.
+fn summarize(flat: &[Op], control: u8, tape: i64, src: u32) -> Option<Vec<Op>> {
+    let mut cur = 0i64;
+    let mut step = 0i64;
+    let mut effects: Vec<(i64, Effect)> = Vec::new();
+
+    for op in flat {
+        match &op.kind {
+            Kind::Add(delta) => {
+                let offset = cur.rem_euclid(tape);
+                if offset == 0 {
+                    step += i64::from(*delta);
+                } else {
+                    add_effect(&mut effects, offset, *delta);
+                }
+            }
+            Kind::Move(delta) => cur += i64::from(*delta),
+            Kind::Clear => {
+                let offset = cur.rem_euclid(tape);
+                if offset == 0 {
+                    // The control cell may only be added to: a store inside
+                    // the body makes the trip count depend on the body itself.
+                    return None;
+                }
+                set_effect(&mut effects, offset, 0);
+            }
+            Kind::Set(value) => {
+                let offset = cur.rem_euclid(tape);
+                if offset == 0 {
+                    return None;
+                }
+                set_effect(&mut effects, offset, *value);
+            }
+            // `try_fold` already screens these out; stay defensive.
+            _ => return None,
+        }
+    }
+
+    if cur.rem_euclid(tape) != 0 {
+        return None;
+    }
+    let step = step.rem_euclid(256) as u8;
+    if step == 0 {
+        return None;
+    }
+
+    // Solve `control + t * step == 0 (mod 256)` for the smallest positive `t`.
+    let g = gcd(i64::from(step), 256);
+    if i64::from(control) % g != 0 {
+        // The control value never reaches zero: the loop does not terminate
+        // when it runs, so no straight-line replacement is valid.
+        return None;
+    }
+    let modulus = 256 / g;
+    let inverse = modular_inverse(i64::from(step) / g, modulus)?;
+    let t = ((-i64::from(control) / g).rem_euclid(modulus) * inverse).rem_euclid(modulus);
+    let t = if t == 0 { modulus } else { t };
+
+    let mut items: Vec<(i64, Kind)> = Vec::new();
+    for (offset, effect) in effects {
+        let kind = match effect {
+            Effect::Const(0) => Kind::Clear,
+            Effect::Const(value) => Kind::Set(value),
+            Effect::Add(total) => {
+                let written = (total.rem_euclid(256) * (t.rem_euclid(256))).rem_euclid(256) as u8;
+                if written == 0 {
+                    continue;
+                }
+                Kind::Add(written)
+            }
+        };
+        items.push((offset, kind));
+    }
+    items.sort_by_key(|(offset, _)| *offset);
+
+    let mut out = Vec::with_capacity(items.len() + 4);
+    let mut here = 0i64;
+    for (offset, kind) in items {
+        if offset != here {
+            out.push(Op::new(
+                Kind::Move((offset - here).rem_euclid(tape) as u16),
+                src,
+            ));
+            here = offset;
+        }
+        out.push(Op::new(kind, src));
+    }
+    if here != 0 {
+        out.push(Op::new(Kind::Move((-here).rem_euclid(tape) as u16), src));
+    }
+    // A terminating loop always leaves its control cell at zero.
+    out.push(Op::new(Kind::Clear, src));
+    Some(out)
+}
+
+/// Accumulate a per-iteration add for `offset`.
+fn add_effect(effects: &mut Vec<(i64, Effect)>, offset: i64, delta: u8) {
+    match effects.iter_mut().find(|(other, _)| *other == offset) {
+        Some((_, Effect::Add(total))) => *total += i64::from(delta),
+        Some((_, Effect::Const(value))) => *value = value.wrapping_add(delta),
+        None => effects.push((offset, Effect::Add(i64::from(delta)))),
+    }
+}
+
+/// Record that `offset` ends at a constant, overwriting any earlier effect.
+fn set_effect(effects: &mut Vec<(i64, Effect)>, offset: i64, value: u8) {
+    match effects.iter_mut().find(|(other, _)| *other == offset) {
+        Some((_, effect)) => *effect = Effect::Const(value),
+        None => effects.push((offset, Effect::Const(value))),
+    }
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a.abs()
+}
+
+/// The multiplicative inverse of `value` modulo `modulus`, if it exists.
+fn modular_inverse(value: i64, modulus: i64) -> Option<i64> {
+    (1..modulus).find(|candidate| (value * candidate).rem_euclid(modulus) == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +687,134 @@ mod tests {
         let cfg = Config::default();
         let lowered = crate::ir::lower::lower(crate::ir::parse::parse(src).unwrap(), &cfg);
         kinds(&peephole(lowered))
+    }
+
+    fn lowered_ops(src: &str) -> Vec<Op> {
+        let cfg = Config::default();
+        crate::ir::lower::lower(crate::ir::parse::parse(src).unwrap(), &cfg)
+    }
+
+    fn lowered_kinds(src: &str) -> Vec<Kind> {
+        kinds(&lowered_ops(src))
+    }
+
+    /// Lower, then run only the constant-trip pass.
+    fn const_trip(src: &str) -> Vec<Op> {
+        let cfg = Config::default();
+        ConstTrip.run(lowered_ops(src), &cfg)
+    }
+
+    fn const_trip_kinds(src: &str) -> Vec<Kind> {
+        kinds(&const_trip(src))
+    }
+
+    /// Execute the small IR subset the pass produces, for tape-level checks.
+    fn execute(ops: &[Op], cells: &mut [u8], ptr: &mut usize) {
+        let mask = cells.len() - 1;
+        for op in ops {
+            match &op.kind {
+                Kind::Add(delta) => cells[*ptr] = cells[*ptr].wrapping_add(*delta),
+                Kind::Move(delta) => *ptr = (*ptr + usize::from(*delta)) & mask,
+                Kind::Set(value) => cells[*ptr] = *value,
+                Kind::Clear => cells[*ptr] = 0,
+                Kind::MulAdd(targets) => {
+                    let value = cells[*ptr];
+                    for (offset, factor) in targets {
+                        let target = (*ptr + usize::from(*offset)) & mask;
+                        cells[target] = cells[target].wrapping_add(value.wrapping_mul(*factor));
+                    }
+                    cells[*ptr] = 0;
+                }
+                Kind::Loop(body) => {
+                    while cells[*ptr] != 0 {
+                        execute(body, cells, ptr);
+                    }
+                }
+                other => panic!("test evaluator does not handle {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn folds_a_known_trip_even_step_loop() {
+        // Entry 4 and a step of -2: the loop runs exactly twice, adding 2 to
+        // the neighbouring cell.
+        let folded = const_trip("++++[>+<--]");
+        assert_eq!(
+            kinds(&folded),
+            vec![
+                Kind::Add(4),
+                Kind::Move(1),
+                Kind::Add(2),
+                Kind::Move(65535),
+                Kind::Clear,
+            ]
+        );
+
+        // Every emitted op points at the `[` of the folded loop.
+        assert!(folded.iter().skip(1).all(|op| op.src == 4));
+
+        let mut cells = vec![0u8; 65_536];
+        let mut ptr = 0;
+        execute(&folded, &mut cells, &mut ptr);
+        assert_eq!((cells[0], cells[1]), (0, 2));
+        assert_eq!(ptr, 0, "the summary returns to the control cell");
+    }
+
+    #[test]
+    fn drops_a_loop_whose_entry_control_is_zero() {
+        // `[>+<--]` is an even-step loop lowering leaves alone. Its cell is
+        // zero at entry, so it never runs and the whole loop disappears.
+        assert!(const_trip_kinds("[>+<--]").is_empty());
+        assert!(const_trip_kinds("[.[-]]").is_empty());
+    }
+
+    #[test]
+    fn keeps_an_even_step_loop_that_can_not_terminate() {
+        // 1 + t * -2 is never 0 modulo 256, so the loop must stay a loop.
+        let before = lowered_kinds("+[>+<--]");
+        let after = const_trip_kinds("+[>+<--]");
+        assert_eq!(after, before);
+        assert!(after.iter().any(|kind| matches!(kind, Kind::Loop(_))));
+    }
+
+    #[test]
+    fn folds_a_nested_loop_that_re_establishes_its_control() {
+        // The outer body clears cell 1 and sets it to 2 through `++` before
+        // the inner even-step loop, so the inner trip count is the same every
+        // iteration and the whole nest folds.
+        let folded = const_trip_kinds("+++[->[-]++[>+<--]<]");
+        assert!(
+            !folded.iter().any(|kind| matches!(kind, Kind::Loop(_))),
+            "expected a straight-line summary, got {folded:?}"
+        );
+
+        let mut cells = vec![0u8; 65_536];
+        let mut ptr = 0;
+        execute(&const_trip("+++[->[-]++[>+<--]<]"), &mut cells, &mut ptr);
+        assert_eq!((cells[0], cells[1], cells[2]), (0, 0, 3));
+    }
+
+    #[test]
+    fn keeps_a_nested_loop_whose_control_drifts() {
+        // Cell 1 starts at 0, so the first inner iteration is skipped; `++`
+        // afterwards leaves 2, so the second outer iteration runs it once. The
+        // inner trip count is not invariant, and the outer loop must stay.
+        let before = lowered_kinds("+++[->[>+<--]++<]");
+        let after = const_trip_kinds("+++[->[>+<--]++<]");
+        assert_eq!(after, before);
+        assert!(after.iter().any(|kind| matches!(kind, Kind::Loop(_))));
+    }
+
+    #[test]
+    fn tracing_disables_const_trip() {
+        let cfg = Config {
+            trace: Some(crate::config::Trace::default()),
+            ..Config::default()
+        };
+        let program = lowered_ops("++++[>+<--]");
+        let rewritten = ConstTrip.run(program.clone(), &cfg);
+        assert_eq!(kinds(&rewritten), kinds(&program));
     }
 
     #[test]
@@ -307,11 +916,11 @@ mod tests {
         assert_eq!(passes(OptLevel::O0).names().count(), 0);
         assert_eq!(
             passes(OptLevel::O1).names().collect::<Vec<_>>(),
-            ["peephole", "fold"]
+            ["peephole", "const-trip", "peephole", "fold"]
         );
         assert_eq!(
             passes(OptLevel::O2).names().collect::<Vec<_>>(),
-            ["peephole", "fold"]
+            ["peephole", "const-trip", "peephole", "fold"]
         );
     }
 

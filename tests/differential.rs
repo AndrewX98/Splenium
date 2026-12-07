@@ -207,6 +207,62 @@ fn o2_matches_o0_on_input_free_terminating_programs() {
     }
 }
 
+/// Constant-trip folding must agree with the interpreter at every optimization
+/// level. The corpus mixes even-step loops, zero-entry loops and nested shapes
+/// whose inner control is re-established inside the outer body with ones where
+/// it drifts, so a fold that assumes the wrong invariance shows up as a
+/// difference from `-O0`.
+#[test]
+fn const_trip_shapes_match_the_interpreter_at_every_level() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+
+    let dir = Scratch::new("const_trip");
+    let mut rng = Rng(0x2026_1207_0000_0001);
+    let mut programs = Vec::new();
+    for _ in 0..24 {
+        // Even entries keep the `-2` loops terminating; the outer `-1` shapes
+        // terminate for any count.
+        let n = 2 * (rng.below(5) + 1);
+        let m = rng.below(5) + 1;
+        programs.push(match rng.below(6) {
+            0 => format!("{n}[>+<--]>.>."),
+            1 => format!("[-]{n}[>+<--]>.>."),
+            2 => format!("{n}[->[-]++[>+<--]<]>.>.>."),
+            3 => format!("{n}[->[>+<--]++<]>>>."),
+            4 => format!("{n}[>{m}[->+<]<-]>.>."),
+            _ => format!("{n}[->++[>+<--]<]>.>."),
+        });
+    }
+
+    let mut compared = 0;
+    for (index, program) in programs.iter().enumerate() {
+        let Some(expected) =
+            interp::run(program, b"", &Semantics::default(), STEP_BUDGET).expect("balanced")
+        else {
+            continue; // a shape that does not terminate inside the budget
+        };
+
+        for level in ["-O0", "-O1", "-O2"] {
+            let name = format!("ct_{index}_{}", level.trim_start_matches('-'));
+            let exe = compile_with(&dir, &name, program, &[level]);
+            let (stdout, stderr, code) = run(&exe, b"");
+
+            assert_eq!(stderr, "", "case {index} {level}: {program:?}");
+            assert_eq!(code, 0, "case {index} {level}: {program:?}");
+            assert_eq!(
+                stdout, expected,
+                "case {index} {level}: program {program:?} diverged"
+            );
+        }
+        compared += 1;
+    }
+
+    assert!(compared >= 12, "only {compared} programs were compared");
+}
+
 /// Scan loops are lowered to a dedicated IR node and a different code shape
 /// (SIMD or a block-unrolled stride loop). Compare terminating scans against
 /// the interpreter on the smallest legal tape, a small tape and the full tape.
