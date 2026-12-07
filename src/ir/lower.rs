@@ -130,10 +130,21 @@ fn flush(out: &mut Vec<Op>, pend: &mut Vec<Raw>, cfg: &Config) {
 }
 
 fn fold_loop(body: Vec<Raw>, src: u32, cfg: &Config) -> Op {
+    // Fast path: a body without nested loops (and the single nested-loop
+    // unwrap, `[[-]]`) folds straight from the raw tree.
     if let Some(kind) = analyse_loop(&body, cfg) {
         return Op::new(kind, src);
     }
-    Op::new(Kind::Loop(fold_group(body, cfg)), src)
+
+    // Bottom-up: lower the body first, so inner loops become straight-line
+    // `Clear`/`MulAdd` operations, then try to summarize that IR. If it can not
+    // be summarized, the lowered body is still better than the raw tree: it
+    // contains no runtime inner loop.
+    let lowered = fold_group(body, cfg);
+    if let Some(kind) = analyse_lowered(&lowered, cfg) {
+        return Op::new(kind, src);
+    }
+    Op::new(Kind::Loop(lowered), src)
 }
 
 /// Try to collapse a loop into straight-line code.
@@ -163,19 +174,175 @@ fn analyse_loop(body: &[Raw], cfg: &Config) -> Option<Kind> {
 
     for op in body {
         match op {
-            Raw::Add(delta, _) => {
-                let off = cur.rem_euclid(tape);
-                match cells.iter_mut().find(|(other, _)| *other == off) {
-                    Some((_, total)) => *total += delta,
-                    None => cells.push((off, *delta)),
-                }
-            }
+            Raw::Add(delta, _) => add_delta(&mut cells, cur.rem_euclid(tape), *delta),
             Raw::Move(delta, _) => cur += delta,
             // I/O and nested loops keep the loop intact.
             Raw::Out(_) | Raw::In(_) | Raw::Loop(_, _) => return None,
         }
     }
 
+    summarize(&cells, cur, tape)
+}
+
+/// Try to collapse an already-lowered loop body into straight-line code.
+///
+/// [`fold_group`] has turned any nested loops into `Clear`/`MulAdd` already, so
+/// this can fold shapes the raw analysis refuses. Two shapes are recognized:
+///
+/// * a body that clears the control cell and only writes other cells through
+///   that clearing `MulAdd`; the outer loop then runs its body exactly once
+///   whenever it runs at all, so it has the same effect as the clearing op;
+/// * a body whose effect is a constant step on the control cell plus constant
+///   deltas on other cells (the same linear model as [`analyse_loop`]).
+///
+/// A `MulAdd` away from the control cell reads a cell whose value is not the
+/// loop control, so its contribution is not constant across iterations; such a
+/// body is left as a runtime loop. That is still a win, because the inner loop
+/// has already been replaced by straight-line code.
+fn analyse_lowered(ops: &[Op], cfg: &Config) -> Option<Kind> {
+    if let Some(kind) = analyse_once(ops, cfg) {
+        return Some(kind);
+    }
+    analyse_linear(ops, cfg)
+}
+
+/// Summarize a body that zeroes the control cell, so the loop runs once.
+///
+/// This covers bodies such as `[[-][-]]` and `[[->+<][-]]`, whose inner loops
+/// have already been lowered, and generalizes the raw `[[-]]` unwrap.
+fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
+    let tape = i64::from(cfg.semantics.tape_cells);
+    let mut cur: i64 = 0;
+    // Control-cell adds before the clearing op. A `MulAdd` reads the control
+    // cell, so these must cancel for it to match the outer loop's `MulAdd`.
+    let mut control_before: i64 = 0;
+    let mut clearing: Option<Kind> = None;
+    let mut after_clearing = false;
+
+    for op in ops {
+        match &op.kind {
+            Kind::Add(delta) => {
+                if cur.rem_euclid(tape) == 0 {
+                    if after_clearing {
+                        // Only a no-op keeps the control cell at zero.
+                        if *delta != 0 {
+                            return None;
+                        }
+                    } else {
+                        control_before += i64::from(*delta);
+                    }
+                } else {
+                    // The write happens once, which the loop summary (scaled by
+                    // the control value) can not express.
+                    return None;
+                }
+            }
+            Kind::Move(delta) => cur += i64::from(*delta),
+            Kind::Clear => {
+                if cur.rem_euclid(tape) != 0 {
+                    // Zeroing an unknown cell is not a constant delta.
+                    return None;
+                }
+                if !after_clearing {
+                    clearing = Some(Kind::Clear);
+                    after_clearing = true;
+                }
+            }
+            Kind::Set(value) => {
+                if cur.rem_euclid(tape) != 0 {
+                    // Setting an unknown cell to a constant is not a constant
+                    // delta either.
+                    return None;
+                }
+                if *value != 0 {
+                    // A non-zero store leaves the loop running, so the body is
+                    // not guaranteed to execute exactly once.
+                    return None;
+                }
+                if !after_clearing {
+                    clearing = Some(Kind::Clear);
+                    after_clearing = true;
+                }
+            }
+            Kind::MulAdd(targets) => {
+                if cur.rem_euclid(tape) != 0 {
+                    // Depends on a non-control cell's value.
+                    return None;
+                }
+                if after_clearing {
+                    // Reads the control cell after it was zeroed: no targets
+                    // are written, so this is a no-op.
+                    continue;
+                }
+                // The inner loop read `v + control_before`; it matches the
+                // outer loop's `MulAdd` only when the earlier adds cancel.
+                if control_before.rem_euclid(256) != 0 {
+                    return None;
+                }
+                // A target on the control cell would be zeroed immediately.
+                if targets
+                    .iter()
+                    .any(|(offset, _)| i64::from(*offset).rem_euclid(tape) == 0)
+                {
+                    return None;
+                }
+                clearing = Some(if targets.is_empty() {
+                    Kind::Clear
+                } else {
+                    Kind::MulAdd(targets.clone())
+                });
+                after_clearing = true;
+            }
+            // I/O is observable, and a surviving loop was not folded.
+            Kind::Out | Kind::In | Kind::Loop(_) => return None,
+        }
+    }
+
+    if cur.rem_euclid(tape) != 0 {
+        return None;
+    }
+    clearing
+}
+
+/// Linear analysis of a lowered body: constant control step, constant deltas
+/// elsewhere. Only `Add`/`Move` are constant contributions; every other op is
+/// rejected (see [`analyse_once`] for bodies whose control cell is zeroed).
+fn analyse_linear(ops: &[Op], cfg: &Config) -> Option<Kind> {
+    let tape = i64::from(cfg.semantics.tape_cells);
+    let mut cells: Vec<(i64, i64)> = Vec::new();
+    let mut cur: i64 = 0;
+
+    for op in ops {
+        match &op.kind {
+            Kind::Add(delta) => add_delta(&mut cells, cur.rem_euclid(tape), i64::from(*delta)),
+            Kind::Move(delta) => cur += i64::from(*delta),
+            // `Clear`/`Set` overwrite a cell, a `MulAdd` reads one, I/O is
+            // observable and a surviving loop is not straight-line: none of
+            // them is a constant per-iteration contribution.
+            Kind::Clear | Kind::Set(_) | Kind::MulAdd(_) | Kind::Out | Kind::In | Kind::Loop(_) => {
+                return None;
+            }
+        }
+    }
+
+    summarize(&cells, cur, tape)
+}
+
+/// Add `delta` to the accumulated write for `offset`, preserving first-touch
+/// order.
+fn add_delta(cells: &mut Vec<(i64, i64)>, offset: i64, delta: i64) {
+    match cells.iter_mut().find(|(other, _)| *other == offset) {
+        Some((_, total)) => *total += delta,
+        None => cells.push((offset, delta)),
+    }
+}
+
+/// Turn per-cell deltas into the summary of a loop.
+///
+/// The pointer must end on its starting cell (possibly after whole laps) and
+/// the control step must be odd. `m = -step^-1 (mod 256)` converts the control
+/// value into an iteration count, so every other cell's delta is scaled by `m`.
+fn summarize(cells: &[(i64, i64)], cur: i64, tape: i64) -> Option<Kind> {
     // The pointer has to be back on its starting cell when the body ends. It may
     // have travelled a whole number of laps in the meantime.
     if cur.rem_euclid(tape) != 0 {
@@ -199,7 +366,7 @@ fn analyse_loop(body: &[Raw], cfg: &Config) -> Option<Kind> {
     let factor = inverse.wrapping_neg();
 
     let mut moves: Vec<(u16, u8)> = Vec::new();
-    for (off, delta) in cells {
+    for &(off, delta) in cells {
         if off == 0 {
             continue;
         }
@@ -383,6 +550,69 @@ mod tests {
         assert_eq!(ops("[[-]]"), vec![Kind::Clear]);
         assert_eq!(ops("[[+]]"), vec![Kind::Clear]);
         assert_eq!(ops("[[->+<]]"), vec![Kind::MulAdd(vec![(1, 1)])]);
+    }
+
+    #[test]
+    fn folds_nested_loops_bottom_up() {
+        // The inner loops fold first, so the outer body is straight-line IR and
+        // the clear at the end lets the outer loop run exactly once.
+        assert_eq!(ops("[[-][-]]"), vec![Kind::Clear]);
+        assert_eq!(ops("[[->+<][-]]"), vec![Kind::MulAdd(vec![(1, 1)])]);
+        assert_eq!(
+            ops("[[->+>+<<][-]]"),
+            vec![Kind::MulAdd(vec![(1, 1), (2, 1)])]
+        );
+    }
+
+    #[test]
+    fn control_adds_before_a_clear_do_not_block_folding() {
+        // `+[-]` zeroes the control cell on the only iteration, so the outer
+        // loop is still a plain clear.
+        assert_eq!(ops("[+[-]]"), vec![Kind::Clear]);
+        // An add *after* the clear leaves the control cell non-zero, so the
+        // loop is not known to run once and must stay.
+        assert!(matches!(ops("[[-]+]")[0], Kind::Loop(_)));
+    }
+
+    #[test]
+    fn keeps_a_nested_loop_when_the_inner_effect_is_not_constant() {
+        // The inner loop runs on cell 1, not on the outer control cell. Its
+        // result depends on cell 1's value, which the outer summary can not
+        // express, so only the inner loop is folded.
+        assert_eq!(
+            ops("[->[->+<]<]"),
+            vec![Kind::Loop(vec![
+                op(Kind::Add(255)),
+                op(Kind::Move(1)),
+                op(Kind::MulAdd(vec![(1, 1)])),
+                op(Kind::Move(65535)),
+            ])]
+        );
+    }
+
+    #[test]
+    fn folds_the_benchmark_fold_program_bottom_up() {
+        // `bench/fold.bf` is four nested loops. The innermost `[>+<-]` folds to
+        // `MulAdd`; the three outer loops still depend on a neighbour and stay
+        // runtime loops, but no longer contain a runtime loop themselves.
+        fn count(ops: &[Op], predicate: fn(&Kind) -> bool) -> usize {
+            ops.iter()
+                .map(|op| {
+                    let mut total = usize::from(predicate(&op.kind));
+                    if let Kind::Loop(body) = &op.kind {
+                        total += count(body, predicate);
+                    }
+                    total
+                })
+                .sum()
+        }
+
+        let lowered = lower(
+            parse(include_str!("../../bench/fold.bf")).unwrap(),
+            &Config::default(),
+        );
+        assert_eq!(count(&lowered, |kind| matches!(kind, Kind::Loop(_))), 3);
+        assert_eq!(count(&lowered, |kind| matches!(kind, Kind::MulAdd(_))), 1);
     }
 
     #[test]
