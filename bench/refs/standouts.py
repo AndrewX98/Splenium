@@ -870,6 +870,7 @@ def table(headers: list[str], rows: list[list[str]], best: list[set[int]], color
 
 
 def render_speed(rows: list[dict], color: bool) -> None:
+    print("Speed — median wall time, lower is better")
     fields = [
         ("ours", "ours -O1"),
         ("ours -O2", "ours -O2"),
@@ -907,6 +908,7 @@ def render_speed(rows: list[dict], color: bool) -> None:
 
 
 def render_size(rows: list[dict], color: bool) -> None:
+    print("Size — generated binary, lower is better")
     fields = [
         ("ours size", "ours -O1"),
         ("ours -O2 size", "ours -O2"),
@@ -948,6 +950,7 @@ def render_size(rows: list[dict], color: bool) -> None:
 
 
 def render_compile(rows: list[dict], color: bool) -> None:
+    print("Compile time — lower is better")
     fields = [
         ("ours compile ms", "ours -O1"),
         ("ours -O2 compile ms", "ours -O2"),
