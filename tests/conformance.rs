@@ -138,9 +138,16 @@ fn cases() -> Vec<Case> {
     ));
     cases.push(Case::new("deeply_nested_fold", "+++[[[-]]].", b"", vec![0]));
     // Constant-trip folding: an even control step lowering leaves alone, but
-    // whose entry value makes the trip count exact.
+    // whose entry value makes the trip count exact. The 100-trip case folds;
+    // the 2-trip one below is too short to pay for the layout change.
     cases.push(Case::new(
         "const_trip_even_step_loop",
+        format!("{}[>+<--].>.", "+".repeat(200)),
+        b"",
+        vec![0, 100],
+    ));
+    cases.push(Case::new(
+        "const_trip_small_trip_stays_a_loop",
         "++++[>+<--].>.",
         b"",
         vec![0, 2],
@@ -153,9 +160,9 @@ fn cases() -> Vec<Case> {
     ));
     cases.push(Case::new(
         "const_trip_nested_control_re_established",
-        "+++[->[-]++[>+<--]<].>.>.",
+        format!("{}[->[-]++[>+<--]<].>.>.", "+".repeat(200)),
         b"",
-        vec![0, 0, 3],
+        vec![0, 0, 200],
     ));
 
     // --- input -----------------------------------------------------------
