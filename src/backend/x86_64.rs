@@ -8,7 +8,7 @@
 //! | register | holds                                              |
 //! |----------|----------------------------------------------------|
 //! | `rbx`    | offset of the current cell inside the tape         |
-//! | `r9`     | base address of the tape, unless tracing is on     |
+//! | `r9`     | tape address, unless tracing is on                 |
 //! | `r13`    | next free byte of the output buffer (output only)  |
 //! | `r10`    | one past the end of the output buffer (output only)|
 //! | `r14`    | next unread byte of the input buffer (input only)  |
@@ -17,6 +17,15 @@
 //! `rax`, `rcx`, `rdx`, `rdi`, `rsi`, `r8`-`r12` are scratch. `r12` carries the
 //! source offset into the `-g` tracer, which also clobbers `r9`; traced builds
 //! therefore address cells as `tape(%rbx)` and leave `r9` free for the tracer.
+//!
+//! On a full 65,536-cell tape without tracing, `r9` points at the *second* of
+//! four aliased copies of the tape (see [`ALIAS_PRELUDE`]). That makes every
+//! wrapped `u16` offset a plain store/load displacement, so `MulAdd` needs no
+//! per-target pointer arithmetic. Narrow or traced builds keep the single
+//! `.bss` tape and the old absolute addressing. If the alias can not be set up
+//! at run time, programs without `MulAdd` continue on the `.bss` tape; programs
+//! with `MulAdd` print a diagnostic and exit, because their displaced stores
+//! are only safe on the aliased tape.
 
 use crate::backend::{Backend, Emitted, Module, Tool, Toolchain};
 use crate::config::Config;
@@ -79,8 +88,130 @@ fn io_usage(ops: &[Op]) -> (bool, bool) {
     (uses_out, uses_in)
 }
 
+/// Runtime setup for the aliased full-size tape, emitted before any tape use.
+///
+/// Four `MAP_SHARED` mappings of one 65,536-byte memfd are placed back to back
+/// and `r9` points at the second one. A signed 16-bit displacement in
+/// `-32768..32767` added to a pointer in `0..65535` therefore always lands
+/// inside the four copies, at the byte the wrapped logical cell would have.
+/// `r8` holds the fd and `r12` the reserved base; tracing is off on this path,
+/// so both are free.
+///
+/// Any failure (memfd_create, ftruncate, mmap, MAP_FIXED) closes the fd and
+/// falls back: programs that only address cells with `0..65535` offsets keep
+/// working on the single `.bss` tape. Programs containing `MulAdd` can not use
+/// that fallback, because the displaced store above would run off the end of
+/// the `.bss` tape for a wrapped target; they exit instead of writing the wrong
+/// cell. (A correct `.bss` fallback would need a per-`MulAdd` runtime branch,
+/// which costs more than the alias saves.)
+const ALIAS_PRELUDE: &str = "\
+	# Four aliased copies of the tape, so a wrapped offset is a displacement.
+	movl	$319, %eax		# memfd_create
+	leaq	.Ltape_name(%rip), %rdi
+	xorl	%esi, %esi
+	syscall
+	testq	%rax, %rax
+	js	.Ltape_setup_fallback
+	movq	%rax, %r8		# fd
+	movl	$77, %eax		# ftruncate(fd, 65536)
+	movq	%r8, %rdi
+	movl	$65536, %esi
+	syscall
+	testq	%rax, %rax
+	js	.Ltape_setup_close
+	movl	$9, %eax		# reserve 4 * 65536 bytes
+	xorl	%edi, %edi
+	movl	$262144, %esi
+	xorl	%edx, %edx		# PROT_NONE
+	movl	$0x22, %r10d		# MAP_PRIVATE|MAP_ANONYMOUS
+	xorl	%r9d, %r9d
+	# MAP_ANONYMOUS ignores the fd on Linux, so the memfd stays in r8.
+	syscall
+	testq	%rax, %rax
+	js	.Ltape_setup_close
+	movq	%rax, %r12		# reserved base
+	movq	%r12, %rdi		# next copy address
+.Ltape_setup_map:
+	movl	$9, %eax		# mmap one copy
+	movl	$65536, %esi
+	movl	$3, %edx		# PROT_READ|PROT_WRITE
+	movl	$0x11, %r10d		# MAP_SHARED|MAP_FIXED
+	xorl	%r9d, %r9d
+	syscall
+	testq	%rax, %rax
+	js	.Ltape_setup_close
+	addq	$65536, %rdi
+	incl	%ebx
+	cmpl	$4, %ebx
+	jne	.Ltape_setup_map
+	movq	%r12, %r9
+	addq	$65536, %r9		# cell 0 of the middle copy
+	xorl	%ebx, %ebx
+	movl	$3, %eax		# close; the mappings survive
+	movq	%r8, %rdi
+	syscall
+	jmp	.Ltape_setup_done
+.Ltape_setup_close:
+	movl	$3, %eax
+	movq	%r8, %rdi
+	syscall
+.Ltape_setup_fallback:
+";
+
+/// Alias setup failed on a program whose cell accesses all fit the `.bss`
+/// tape: carry on with the old single-copy path.
+const ALIAS_FALLBACK_TAPE: &str = "\
+	leaq	tape(%rip), %r9
+	xorl	%ebx, %ebx
+.Ltape_setup_done:
+";
+
+/// Alias setup failed on a program with a `MulAdd`. The displaced stores are
+/// only safe on the aliased tape, so write a diagnostic and exit rather than
+/// corrupt a wrapped cell.
+///
+/// A correct `.bss` fallback would need a per-`MulAdd` runtime branch selecting
+/// the old pointer arithmetic, which costs more than the alias saves.
+fn alias_fallback_exit(diag_len: usize) -> String {
+    format!(
+        "\
+	movl	$1, %eax		# write the diagnostic
+	movl	$2, %edi		# stderr
+	leaq	.Ltape_diag(%rip), %rsi
+	movl	${diag_len}, %edx
+	syscall
+	movl	$60, %eax		# exit(1)
+	movl	$1, %edi
+	syscall
+.Ltape_setup_done:
+"
+    )
+}
+
+/// The diagnostic written when a `MulAdd` program can not get the alias.
+const ALIAS_DIAG: &str = "brainfuck: no aliased tape for MulAdd\n";
+
+/// Whether any `MulAdd` appears in the program, nested loops included.
+///
+/// A `MulAdd` is the one operation whose aliased encoding is not valid on the
+/// single `.bss` tape, so the runtime fallback needs to know whether it may
+/// continue after a failed alias setup.
+fn uses_mul_add(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match &op.kind {
+        Kind::MulAdd(_) => true,
+        Kind::Loop(body) => uses_mul_add(body),
+        _ => false,
+    })
+}
+
 /// Register setup, trimmed to the paths the program actually uses.
-fn prelude(uses_out: bool, uses_in: bool, tape_base: bool) -> String {
+fn prelude(
+    uses_out: bool,
+    uses_in: bool,
+    tape_base: bool,
+    tape_alias: bool,
+    alias_exit: bool,
+) -> String {
     let mut text = String::from(
         "\
 # Generated by BrainFuck. x86-64 Linux, freestanding (no libc).
@@ -90,7 +221,14 @@ _start:
 	xorl	%ebx, %ebx		# tape offset of the current cell
 ",
     );
-    if tape_base {
+    if tape_alias {
+        text.push_str(ALIAS_PRELUDE);
+        if alias_exit {
+            text.push_str(&alias_fallback_exit(ALIAS_DIAG.len()));
+        } else {
+            text.push_str(ALIAS_FALLBACK_TAPE);
+        }
+    } else if tape_base {
         // `r9` is scratch and survives syscalls, so untraced builds can keep
         // the link-time tape address there and use a 3-byte cell access.
         text.push_str("\tleaq\ttape(%rip), %r9\t\t# tape base\n");
@@ -126,13 +264,23 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         uses_out = true;
     }
     let tape_base = cfg.trace.is_none();
+    // A full tape can be mapped four times so wrapped offsets become plain
+    // displacements. The tracer clobbers `r9` and needs the absolute symbol,
+    // so only untraced full-tape builds use the alias.
+    let tape_alias = tape_base && cfg.semantics.tape_mask() == 0xFFFF;
+    // Without the alias a MulAdd's displaced store would leave the `.bss`
+    // tape, so those programs must fail loudly instead of continuing.
+    let has_mul_add = uses_mul_add(module.ops);
+    let alias_exit = tape_alias && has_mul_add;
 
     let mut emitter = Generator {
-        asm: prelude(uses_out, uses_in, tape_base),
+        asm: prelude(uses_out, uses_in, tape_base, tape_alias, alias_exit),
         next_label: 0,
         uses_out,
         uses_in,
         tape_base,
+        tape_alias,
+        has_mul_add,
         consts: Vec::new(),
     };
     emitter.emit_ops(module.ops, cfg, 0);
@@ -290,8 +438,12 @@ struct Generator {
     next_label: usize,
     uses_out: bool,
     uses_in: bool,
-    /// Untraced builds address cells through `r9`, which holds `tape`.
+    /// Untraced builds address cells through `r9`.
     tape_base: bool,
+    /// `r9` points into a four-way alias of the full-size tape.
+    tape_alias: bool,
+    /// The program contains a `MulAdd`, so a failed alias must abort.
+    has_mul_add: bool,
     /// Constant output blobs, in emission order, for the `.rodata` section.
     consts: Vec<Vec<u8>>,
 }
@@ -640,30 +792,48 @@ impl Generator {
                     self.emit_pointer_step(*delta as i16, cfg, depth);
                 }
                 Kind::MulAdd(moves) => {
-                    let text = format!("movzbl\t{}, %ecx", self.cell("%rbx"));
-                    self.line(depth, &text);
-                    for (offset, factor) in moves {
-                        if mask == 0xFFFF {
-                            // `movl` zeroes rdx's upper half and the 16-bit add
-                            // wraps the offset, so the result is already masked.
-                            self.line(depth, "movl\t%ebx, %edx");
-                            self.line(depth, &format!("addw\t${}, %dx", *offset as i16));
-                        } else {
-                            let text = format!("leal\t{}(%rbx), %edx", *offset as i16);
-                            self.line(depth, &text);
-                            self.line(depth, &format!("andl\t${mask}, %edx"));
+                    if self.tape_alias {
+                        // The four-way mapping makes the wrapped target a
+                        // signed displacement: no per-target pointer copy.
+                        self.line(depth, "movzbl\t(%rbx,%r9), %ecx\t# source value");
+                        for (offset, factor) in moves {
+                            let target = format!("{}(%rbx,%r9)", *offset as i16);
+                            if *factor == 1 {
+                                self.line(depth, &format!("addb\t%cl, {target}"));
+                            } else {
+                                let text = format!("imull\t${factor}, %ecx, %eax");
+                                self.line(depth, &text);
+                                self.line(depth, &format!("addb\t%al, {target}"));
+                            }
                         }
-                        let target = self.cell("%rdx");
-                        if *factor == 1 {
-                            self.line(depth, &format!("addb\t%cl, {target}"));
-                        } else {
-                            let text = format!("imull\t${factor}, %ecx, %eax");
-                            self.line(depth, &text);
-                            self.line(depth, &format!("addb\t%al, {target}"));
+                        // Only after every target has read the original value.
+                        self.line(depth, "movb\t$0, (%rbx,%r9)\t# clear source");
+                    } else {
+                        let text = format!("movzbl\t{}, %ecx", self.cell("%rbx"));
+                        self.line(depth, &text);
+                        for (offset, factor) in moves {
+                            if mask == 0xFFFF {
+                                // `movl` zeroes rdx's upper half and the 16-bit add
+                                // wraps the offset, so the result is already masked.
+                                self.line(depth, "movl\t%ebx, %edx");
+                                self.line(depth, &format!("addw\t${}, %dx", *offset as i16));
+                            } else {
+                                let text = format!("leal\t{}(%rbx), %edx", *offset as i16);
+                                self.line(depth, &text);
+                                self.line(depth, &format!("andl\t${mask}, %edx"));
+                            }
+                            let target = self.cell("%rdx");
+                            if *factor == 1 {
+                                self.line(depth, &format!("addb\t%cl, {target}"));
+                            } else {
+                                let text = format!("imull\t${factor}, %ecx, %eax");
+                                self.line(depth, &text);
+                                self.line(depth, &format!("addb\t%al, {target}"));
+                            }
                         }
+                        let text = format!("movb\t$0, {}", self.cell("%rbx"));
+                        self.line(depth, &text);
                     }
-                    let text = format!("movb\t$0, {}", self.cell("%rbx"));
-                    self.line(depth, &text);
                 }
                 Kind::Out => {
                     let skip = self.label();
@@ -795,6 +965,15 @@ in_buf:
             for (index, bytes) in self.consts.iter().enumerate() {
                 text.push_str(&format!(".Lconst_{index}:\n"));
                 append_bytes(&mut text, bytes);
+            }
+        }
+        if self.tape_alias {
+            // Name for memfd_create and the diagnostic for a failed alias on a
+            // program that can not use the `.bss` fallback.
+            text.push_str("\n\t.section .rodata\n.Ltape_name:\n\t.asciz\t\"tape\"\n");
+            if self.has_mul_add {
+                text.push_str(".Ltape_diag:\n");
+                append_bytes(&mut text, ALIAS_DIAG.as_bytes());
             }
         }
         self.asm.push_str(&text);
@@ -965,8 +1144,140 @@ mod tests {
         ];
         let asm = asm_ops(&ops, &Config::default());
         assert!(asm.contains("addw\t$1, %bx"));
-        assert!(asm.contains("addw\t$1, %dx"));
         assert!(!asm.contains("andl\t$65535"));
+        // The target is a displacement from the current cell, not a copy of
+        // the pointer.
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"));
+        assert!(!asm.contains("addw\t$1, %dx"));
+    }
+
+    #[test]
+    fn full_tape_muladd_uses_displaced_stores() {
+        let ops = vec![ir::Op::new(
+            Kind::MulAdd(vec![(1, 1), (2, 3), (65535, 1), (0, 1)]),
+            0,
+        )];
+        let asm = asm_ops(&ops, &Config::default());
+
+        assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"));
+        // Factor one is a direct byte add; larger factors scale `ecx` first.
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"));
+        assert!(asm.contains("imull\t$3, %ecx, %eax"));
+        assert!(asm.contains("addb\t%al, 2(%rbx,%r9)"));
+        // 65535 is -1 as a signed 16-bit displacement, reaching the last cell
+        // through the copy before the current one.
+        assert!(asm.contains("addb\t%cl, -1(%rbx,%r9)"));
+        // Offset zero still adds, then the source is cleared last.
+        assert!(asm.contains("addb\t%cl, 0(%rbx,%r9)"));
+        assert!(asm.contains("movb\t$0, (%rbx,%r9)"));
+
+        // No per-target pointer arithmetic on the alias path.
+        assert!(!asm.contains("movl\t%ebx, %edx"));
+        assert!(!asm.contains("addw\t$1, %dx"));
+        assert!(!asm.contains("andl\t$65535"));
+    }
+
+    #[test]
+    fn muladd_reads_the_source_before_zeroing_it() {
+        let ops = vec![ir::Op::new(Kind::MulAdd(vec![(0, 1), (1, 2)]), 0)];
+        let asm = asm_ops(&ops, &Config::default());
+
+        let read = asm.find("movzbl\t(%rbx,%r9), %ecx").expect("source read");
+        let add = asm.find("addb\t%cl, 0(%rbx,%r9)").expect("in-place target");
+        let clear = asm.find("movb\t$0, (%rbx,%r9)").expect("source clear");
+        assert!(read < add && add < clear, "{asm}");
+    }
+
+    #[test]
+    fn the_full_tape_prelude_aliases_the_tape() {
+        let asm = asm_for("+>+");
+        assert!(asm.contains("movl\t$319, %eax"));
+        assert!(asm.contains("movl\t$77, %eax"));
+        assert!(asm.contains("movl\t$262144, %esi"));
+        assert!(asm.contains("leaq\t.Ltape_name(%rip), %rdi"));
+        assert!(asm.contains(".Ltape_name:"));
+        assert!(asm.contains("\t.asciz\t\"tape\""));
+        assert!(asm.contains("movq\t%r12, %rdi"));
+        // Four MAP_SHARED|MAP_FIXED copies from one mapping loop, then the
+        // centred base.
+        assert_eq!(asm.matches("movl\t$0x11, %r10d").count(), 1);
+        assert!(asm.contains(".Ltape_setup_map:"));
+        assert!(asm.contains("cmpl\t$4, %ebx"));
+        assert!(asm.contains("jne\t.Ltape_setup_map"));
+        assert!(asm.contains("addq\t$65536, %r9"));
+        // Failure closes the fd and falls back to the .bss tape.
+        assert!(asm.contains(".Ltape_setup_fallback:"));
+        assert!(asm.contains("leaq\ttape(%rip), %r9"));
+    }
+
+    #[test]
+    fn optimizing_a_full_tape_muladd_drops_the_pointer_copy() {
+        // `,` keeps whole-program folding from erasing the loop, so `-O1`
+        // lowers this to a real `MulAdd` on the aliased tape.
+        let asm = emit_asm("<,[>+<-]>.", &Config::default());
+        assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"));
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"));
+        assert!(!asm.contains("movl\t%ebx, %edx"));
+        assert!(!asm.contains("addw\t$1, %dx"));
+    }
+
+    #[test]
+    fn a_failed_alias_aborts_muladd_programs() {
+        // The displaced store is only valid on the alias, so the failure path
+        // must not silently continue on the `.bss` tape.
+        let ops = vec![ir::Op::new(Kind::MulAdd(vec![(1, 1)]), 0)];
+        let asm = asm_ops(&ops, &Config::default());
+
+        assert!(asm.contains(".Ltape_setup_fallback:"));
+        assert!(asm.contains(".Ltape_diag:"));
+        assert!(asm.contains(&format!("movl\t${}, %edx", ALIAS_DIAG.len())));
+        assert!(asm.contains("movl\t$2, %edi"));
+        assert!(asm.contains("movl\t$60, %eax"));
+        assert!(!asm.contains("leaq\ttape(%rip), %r9"));
+    }
+
+    #[test]
+    fn a_failed_alias_continues_on_the_bss_tape_without_muladd() {
+        let asm = asm_for("<+>.");
+        assert!(asm.contains(".Ltape_setup_fallback:"));
+        assert!(asm.contains("leaq\ttape(%rip), %r9"));
+        assert!(!asm.contains(".Ltape_diag:"));
+        assert!(!asm.contains("refusing to run"));
+    }
+
+    #[test]
+    fn narrow_tapes_keep_the_old_masked_muladd() {
+        let cfg = Config {
+            semantics: crate::config::Semantics {
+                tape_cells: 16,
+                ..crate::config::Semantics::default()
+            },
+            ..Config::default()
+        };
+        let ops = vec![ir::Op::new(Kind::MulAdd(vec![(1, 1)]), 0)];
+        let asm = asm_ops(&ops, &cfg);
+
+        assert!(!asm.contains("memfd_create"));
+        assert!(!asm.contains(".Ltape_name"));
+        assert!(!asm.contains("65536"));
+        assert!(asm.contains("leal\t1(%rbx), %edx"));
+        assert!(asm.contains("andl\t$15, %edx"));
+        assert!(asm.contains("addb\t%cl, (%rdx,%r9)"));
+        assert!(asm.contains("movb\t$0, (%rbx,%r9)"));
+    }
+
+    #[test]
+    fn traced_full_tape_muladd_keeps_the_pointer_copy() {
+        let ops = vec![ir::Op::new(Kind::MulAdd(vec![(1, 1)]), 0)];
+        let asm = asm_ops(&ops, &trace_cfg());
+
+        assert!(!asm.contains("memfd_create"));
+        assert!(!asm.contains(".Ltape_name"));
+        assert!(!asm.contains("(%rbx,%r9)"));
+        assert!(asm.contains("movl\t%ebx, %edx"));
+        assert!(asm.contains("addw\t$1, %dx"));
+        assert!(asm.contains("addb\t%cl, tape(%rdx)"));
+        assert!(asm.contains("movb\t$0, tape(%rbx)"));
     }
 
     #[test]
@@ -992,6 +1303,9 @@ mod tests {
     #[test]
     fn untraced_programs_use_a_tape_base_register() {
         let plain = asm_for("+>+");
+        // Full untraced builds point r9 at the middle alias copy; the .bss
+        // address only appears on the failure path.
+        assert!(plain.contains("addq\t$65536, %r9"));
         assert!(plain.contains("leaq\ttape(%rip), %r9"));
         assert!(plain.contains("(%rbx,%r9)"));
 

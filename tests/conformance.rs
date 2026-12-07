@@ -182,6 +182,22 @@ fn cases() -> Vec<Case> {
         b"",
         vec![0, 3],
     ));
+    // `MulAdd` targets are wrapped offsets. Moving left from cell 0 lands on
+    // 65,535, so a copy to the right must arrive at cell 0 through the alias.
+    // The input keeps the optimizing levels from folding the whole program to a
+    // constant, so the multiply-add path actually runs.
+    cases.push(Case::new(
+        "muladd_crosses_the_tape_wrap",
+        "<,[>+<-]>.",
+        b"A",
+        b"A".to_vec(),
+    ));
+    cases.push(Case::new(
+        "scaled_muladd_crosses_the_tape_wrap",
+        "<,[->++<]>.",
+        b"A",
+        vec![130],
+    ));
 
     // --- bulk output -----------------------------------------------------
     // `-` sets the cell to 255, then the loop writes 255..1 and stops at 0.

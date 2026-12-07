@@ -344,6 +344,33 @@ fn keeps_the_assembly_on_request() {
 }
 
 #[test]
+fn full_tape_muladd_uses_displaced_stores_and_narrow_tape_masks() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+    let dir = Scratch::new("muladd_tape_alias");
+    // The input keeps `-O1` from folding the program, so the copy loop becomes
+    // a real `MulAdd`.
+    let program = "<,[>+<-]>.";
+
+    compile_with(&dir, "full", program, &["-O1", "-S"]);
+    let full = std::fs::read_to_string(dir.join("full.s")).expect("full assembly");
+    assert!(full.contains("addb\t%cl, 1(%rbx,%r9)"), "{full}");
+    assert!(!full.contains("movl\t%ebx, %edx"), "{full}");
+    assert!(!full.contains("addw\t$1, %dx"), "{full}");
+
+    // A narrow tape cannot use the four-way alias; it keeps the mask and the
+    // per-target pointer copy.
+    compile_with(&dir, "narrow", program, &["-O1", "--tape-cells=16", "-S"]);
+    let narrow = std::fs::read_to_string(dir.join("narrow.s")).expect("narrow assembly");
+    assert!(narrow.contains("leal\t1(%rbx), %edx"), "{narrow}");
+    assert!(narrow.contains("andl\t$15, %edx"), "{narrow}");
+    assert!(narrow.contains("addb\t%cl, (%rdx,%r9)"), "{narrow}");
+    assert!(!narrow.contains(".Ltape_name"), "{narrow}");
+}
+
+#[test]
 fn accepts_a_source_file() {
     if !toolchain_available() {
         eprintln!("skipping: `as`/`ld` not found");
