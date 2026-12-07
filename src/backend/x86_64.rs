@@ -302,7 +302,10 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
 
     // The SSE/block scan expansions are fast but large, and the cost is paid
     // once per `Scan` site. Past either gate the scalar scan keeps the binary
-    // small without changing semantics.
+    // small without changing semantics. The same "small program" decision also
+    // controls the short ±1 pointer encoding: in a large program the one-byte
+    // shortening shifts hot loops across fetch boundaries and costs more in
+    // speed than it saves in size.
     let scan_inline = scan_sites(module.ops) <= SCAN_INLINE_SITE_LIMIT
         && crate::ir::count(module.ops) <= LARGE_PROGRAM_OPS;
 
@@ -314,6 +317,7 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         tape_base,
         tape_alias,
         scan_inline,
+        compact_moves: scan_inline,
         consts: Vec::new(),
     };
     emitter.emit_ops(module.ops, cfg, 0);
@@ -477,6 +481,8 @@ struct Generator {
     tape_alias: bool,
     /// Whether scans may use the inlined SSE/block fast paths.
     scan_inline: bool,
+    /// Whether ±1 pointer moves may use the shorter `incw`/`decw` encoding.
+    compact_moves: bool,
     /// Constant output blobs, in emission order, for the `.rodata` section.
     consts: Vec<Vec<u8>>,
 }
@@ -523,13 +529,16 @@ impl Generator {
         if mask == 0xFFFF {
             // On a full 65,536-cell tape `ebx` only ever holds 0..65535, so a
             // 16-bit increment wraps exactly like the mask, and `incw`/`decw`
-            // encode one byte shorter than `addw $±1`. This is safe only
-            // because no code observes the flags between a pointer step and
-            // the next flag-setting instruction: every consumer of a step
-            // branches on a freshly computed condition, never on these flags.
+            // encode one byte shorter than `addw $±1`. The shortcut is only
+            // taken in small programs: in a large one the shortening shifts
+            // hot loops across fetch boundaries and costs more in speed than
+            // it saves in size. It is safe only because no code observes the
+            // flags between a pointer step and the next flag-setting
+            // instruction: every consumer of a step branches on a freshly
+            // computed condition, never on these flags.
             match delta {
-                1 => self.line(depth, "incw\t%bx"),
-                -1 => self.line(depth, "decw\t%bx"),
+                1 if self.compact_moves => self.line(depth, "incw\t%bx"),
+                -1 if self.compact_moves => self.line(depth, "decw\t%bx"),
                 _ => self.line(depth, &format!("addw\t${delta}, %bx")),
             }
         } else {
@@ -1545,6 +1554,18 @@ mod tests {
         // The tight scan loop keeps the explicit add.
         assert!(scalar.contains("addw\t$1, %bx"));
         assert!(!scalar.contains("incw\t%bx"));
+    }
+
+    #[test]
+    fn large_programs_keep_the_immediate_pointer_step() {
+        // One ±1 move plus enough filler to cross the op gate: the short
+        // encoding is only used in small programs, where it does not disturb
+        // the layout of long-running loops.
+        let mut ops = vec![ir::Op::new(Kind::Move(1), 0)];
+        ops.extend((0..LARGE_PROGRAM_OPS).map(|_| ir::Op::new(Kind::Clear, 0)));
+        let asm = asm_ops(&ops, &Config::default());
+        assert!(asm.contains("addw\t$1, %bx"), "{asm}");
+        assert!(!asm.contains("incw\t%bx"), "{asm}");
     }
 
     #[test]
