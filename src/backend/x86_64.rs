@@ -224,6 +224,15 @@ fn scan_sites(ops: &[Op]) -> usize {
         })
         .sum()
 }
+/// Largest IR for which deferred pointer folding is enabled.
+///
+/// Folding removes `addw`s but makes cell accesses address `rbx + deferred`,
+/// which is a microarchitectural win on small, pointer-heavy programs and a
+/// loss on large ones: `awib-0.4` has ~15k ops and gets ~9% slower despite its
+/// smaller code, while `factor` (~810 ops) and `mandelbrot` (~2.3k ops) both
+/// improve. On top of that, folded displacements are not worth any risk for
+/// big programs. The cutoff is the same 4,096-op size budget used elsewhere.
+const FOLD_MAX_OPS: usize = 4096;
 
 /// Total number of `MulAdd` target stores in the program, nested loops
 /// included.
@@ -299,6 +308,16 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
     let tape_alias = tape_base
         && cfg.semantics.tape_mask() == 0xFFFF
         && mul_add_targets >= MUL_ADD_ALIAS_THRESHOLD;
+    // Folding pointer moves into cell displacements is only safe when every
+    // wrapped offset is a legal displacement into the four-copy alias, which
+    // rules out tracing (it clobbers `r9`) and every tape that is not the full
+    // 65,536 cells. It rides on the same `MulAdd` gate as the alias, and only
+    // pays off for programs small enough to keep the folded instruction stream
+    // in the front end (see [`FOLD_MAX_OPS`]).
+    let fold = cfg.trace.is_none()
+        && tape_alias
+        && cfg.semantics.tape_mask() == 0xFFFF
+        && crate::ir::count(module.ops) <= FOLD_MAX_OPS;
 
     // The SSE/block scan expansions are fast but large, and the cost is paid
     // once per `Scan` site. Past either gate the scalar scan keeps the binary
@@ -314,6 +333,8 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         tape_base,
         tape_alias,
         scan_inline,
+        fold,
+        deferred: 0,
         consts: Vec::new(),
     };
     emitter.emit_ops(module.ops, cfg, 0);
@@ -345,6 +366,7 @@ fn epilogue(io_buffer: usize, uses_out: bool, uses_in: bool) -> String {
         text.push_str(
             "
 # Write out_buf[0..r13] to stdout, then reset the buffer.
+# Preserves rbx and r9, so a folded pointer displacement survives the call.
 flush_out:
 	leaq	out_buf(%rip), %rsi
 	movq	%r13, %rdx
@@ -372,6 +394,7 @@ flush_out:
         text.push_str(&format!(
             "
 # Refill the input buffer from stdin. Clobbers rax, rdi, rsi, rdx.
+# Preserves rbx and r9, so a folded pointer displacement survives the call.
 refill_in:
 .Lrefill_read:
 	xorl	%eax, %eax		# read
@@ -477,8 +500,32 @@ struct Generator {
     tape_alias: bool,
     /// Whether scans may use the inlined SSE/block fast paths.
     scan_inline: bool,
+    /// Fold intra-region `Move`s into this cell displacement.
+    ///
+    /// Only set for untraced, aliased full-tape builds. While it is set the
+    /// logical current cell is `(rbx + deferred) mod 65536`, with `deferred`
+    /// canonical in `[-32768, 32767]` and, in practice, held inside the signed
+    /// 8-bit displacement range so `addw` can flush it with an imm8.
+    fold: bool,
+    /// The folded displacement described above; always zero when `!fold`.
+    deferred: i32,
     /// Constant output blobs, in emission order, for the `.rodata` section.
     consts: Vec<Vec<u8>>,
+}
+
+/// Wrap a logical pointer offset into a signed 16-bit displacement.
+///
+/// A `u16` offset such as `65535` means one cell *before* the current one, so
+/// it has to become `-1` for the assembler rather than a positive `65535`
+/// (which would be a disp32). The same canonicalisation keeps a folded
+/// displacement inside the four-copy alias window.
+fn canonical_disp(d: i32) -> i32 {
+    let wrapped = d.rem_euclid(65_536);
+    if wrapped >= 32_768 {
+        wrapped - 65_536
+    } else {
+        wrapped
+    }
 }
 
 impl Generator {
@@ -501,12 +548,35 @@ impl Generator {
     /// Untraced builds put the tape base in `%r9`, so the access is a SIB
     /// operand instead of a 32-bit displacement. The tracer clobbers `%r9`,
     /// so traced builds keep the absolute `tape(...)` form.
+    ///
+    /// While [`Self::fold`] is set, `%rbx` addresses `rbx + deferred` instead
+    /// of `rbx`: an intra-region `Move` only changes the displacement, and the
+    /// real `addw` is deferred until a boundary that needs a canonical pointer.
+    /// Other pointer registers (the non-aliased `MulAdd` path's `%rdx`) are
+    /// never folded.
     fn cell(&self, ptr: &str) -> String {
         if self.tape_base {
-            format!("({ptr},%r9)")
+            if self.fold && ptr == "%rbx" && self.deferred != 0 {
+                format!("{}({ptr},%r9)", self.deferred)
+            } else {
+                format!("({ptr},%r9)")
+            }
         } else {
             format!("tape({ptr})")
         }
+    }
+
+    /// Emit the deferred pointer movement, leaving `%rbx` canonical again.
+    ///
+    /// Only plain `addw` is used: the 16-bit add wraps exactly like the tape
+    /// mask, which `leal` plus a mask would not preserve on this path (and the
+    /// flush must always be inside the alias window). A zero displacement needs
+    /// no instruction, so a flush at a clean boundary is free.
+    fn flush(&mut self, depth: usize) {
+        if self.fold && self.deferred != 0 {
+            self.line(depth, &format!("addw\t${}, %bx", self.deferred));
+        }
+        self.deferred = 0;
     }
 
     /// Hand the current source offset to the tracer and snapshot the machine.
@@ -521,9 +591,28 @@ impl Generator {
     fn emit_pointer_step(&mut self, delta: i16, cfg: &Config, depth: usize) {
         let mask = cfg.semantics.tape_mask();
         if mask == 0xFFFF {
-            // On a full 65,536-cell tape `ebx` only ever holds 0..65535, so a
-            // 16-bit add wraps exactly like the mask.
-            self.line(depth, &format!("addw\t${delta}, %bx"));
+            if self.fold {
+                let delta = i32::from(delta);
+                // A move that can not itself be a disp8 is not worth folding:
+                // flush the pending offset, then do the move directly. `addw`
+                // keeps the 16-bit wrap, unlike `leal`.
+                if !(-128..=127).contains(&delta) {
+                    self.flush(depth);
+                    self.line(depth, &format!("addw\t${delta}, %bx"));
+                    return;
+                }
+                // Only every cell between the two states must stay inside the
+                // disp8 window. Crossing it means flushing the old displacement
+                // first, after which the move fits again.
+                if !(-128..=127).contains(&(self.deferred + delta)) {
+                    self.flush(depth);
+                }
+                self.deferred = canonical_disp(self.deferred + delta);
+            } else {
+                // On a full 65,536-cell tape `ebx` only ever holds 0..65535, so
+                // a 16-bit add wraps exactly like the mask.
+                self.line(depth, &format!("addw\t${delta}, %bx"));
+            }
         } else {
             self.line(depth, &format!("leal\t{delta}(%rbx), %ebx"));
             self.line(depth, &format!("andl\t${mask}, %ebx"));
@@ -537,9 +626,14 @@ impl Generator {
             // Rotate: test at the bottom, so an iteration costs one
             // conditional branch instead of a jmp plus a test.
             let test = self.label();
+            // Both paths into the test (the initial `jmp` and the fall-through
+            // after the body) must see a canonical pointer, and the back edge
+            // enters `top` with that same canonical state.
+            self.flush(depth);
             self.line(depth, &format!("jmp\t{test}"));
             self.line(depth, &format!("{top}:"));
             self.emit_ops(body, cfg, depth);
+            self.flush(depth);
             self.line(depth, &format!("{test}:"));
             let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
             self.line(depth, &text);
@@ -833,10 +927,18 @@ impl Generator {
                 Kind::MulAdd(moves) => {
                     if self.tape_alias {
                         // The four-way mapping makes the wrapped target a
-                        // signed displacement: no per-target pointer copy.
-                        self.line(depth, "movzbl\t(%rbx,%r9), %ecx\t# source value");
+                        // signed displacement: no per-target pointer copy. The
+                        // source and every target are offset by the folded
+                        // pointer state, and the final displacement is
+                        // canonicalised so it never leaves the alias window.
+                        let source = self.cell("%rbx");
+                        self.line(depth, &format!("movzbl\t{source}, %ecx\t# source value"));
                         for (offset, factor) in moves {
-                            let target = format!("{}(%rbx,%r9)", *offset as i16);
+                            // `*offset` is a wrapping `u16`: reinterpret it as
+                            // `i16` (65535 -> -1) before adding the folded
+                            // displacement, never format it as a positive u16.
+                            let disp = canonical_disp(i32::from(*offset as i16) + self.deferred);
+                            let target = format!("{disp}(%rbx,%r9)");
                             if *factor == 1 {
                                 self.line(depth, &format!("addb\t%cl, {target}"));
                             } else {
@@ -846,7 +948,7 @@ impl Generator {
                             }
                         }
                         // Only after every target has read the original value.
-                        self.line(depth, "movb\t$0, (%rbx,%r9)\t# clear source");
+                        self.line(depth, &format!("movb\t$0, {source}\t# clear source"));
                     } else {
                         let text = format!("movzbl\t{}, %ecx", self.cell("%rbx"));
                         self.line(depth, &text);
@@ -874,6 +976,9 @@ impl Generator {
                         self.line(depth, &text);
                     }
                 }
+                // `flush_out` (and `refill_in` in the `In` branch) preserve
+                // %rbx and %r9, so a folded displacement may safely stay
+                // pending across any of the I/O operations.
                 Kind::Out => {
                     let skip = self.label();
                     let text = format!("movb\t{}, %al", self.cell("%rbx"));
@@ -956,7 +1061,14 @@ impl Generator {
                         let body = [Op::new(Kind::Move(*stride as u16), op.src)];
                         self.emit_loop(op.src, &body, cfg, depth);
                     } else {
+                        // Every scan routine updates `%ebx` itself (and assumes
+                        // it is canonical), so it neither starts from a folded
+                        // displacement nor leaves one behind.
+                        self.flush(depth);
+                        let fold = self.fold;
+                        self.fold = false;
                         self.emit_fast_scan(*stride, *target, cfg, depth);
+                        self.fold = fold;
                     }
                 }
             }
@@ -1657,5 +1769,160 @@ mod tests {
         assert!(!asm.contains("syscall\n\tcall"));
         // Only the exit syscall remains.
         assert_eq!(asm.matches("syscall").count(), 1, "{asm}");
+    }
+
+    #[test]
+    fn folded_displacements_are_canonical_signed_16_bit_values() {
+        assert_eq!(canonical_disp(0), 0);
+        assert_eq!(canonical_disp(65_535), -1);
+        assert_eq!(canonical_disp(-1), -1);
+        assert_eq!(canonical_disp(32_767), 32_767);
+        assert_eq!(canonical_disp(32_768), -32_768);
+        assert_eq!(canonical_disp(65_536), 0);
+        assert_eq!(canonical_disp(-32_769), 32_767);
+    }
+
+    #[test]
+    fn folded_moves_cross_to_and_flush_at_the_disp8_boundary() {
+        // Alias gate first, so folding is on for the moves that follow.
+        let mut ops = alias_mul_add(vec![(1, 1)]);
+        // 5 + 5 + 5 fits, so only one 15-byte flush is needed when 200 pushes
+        // the pending displacement out of the signed 8-bit range.
+        for _ in 0..3 {
+            ops.push(ir::Op::new(Kind::Move(5), 0));
+        }
+        ops.push(ir::Op::new(Kind::Move(200), 0));
+        let asm = asm_ops(&ops, &Config::default());
+
+        assert!(asm.contains("addw\t$15, %bx"), "{asm}");
+        assert!(asm.contains("addw\t$200, %bx"), "{asm}");
+        // Individual moves were folded, not emitted one at a time.
+        assert!(!asm.contains("addw\t$5, %bx"), "{asm}");
+        assert!(!asm.contains("addw\t$10, %bx"), "{asm}");
+
+        // Two 100-cell moves can not both fit in the pending displacement:
+        // the first is flushed before the second is folded.
+        let mut crossing = alias_mul_add(vec![(1, 1)]);
+        crossing.push(ir::Op::new(Kind::Move(100), 0));
+        crossing.push(ir::Op::new(Kind::Move(100), 0));
+        let asm = asm_ops(&crossing, &Config::default());
+        assert_eq!(asm.matches("addw\t$100, %bx").count(), 1, "{asm}");
+    }
+
+    #[test]
+    fn loops_flush_the_folded_pointer_on_both_paths_to_the_test() {
+        let mut ops = alias_mul_add(vec![(1, 1)]);
+        ops.push(ir::Op::new(Kind::Move(3), 0));
+        ops.push(ir::Op::new(
+            Kind::Loop(vec![
+                ir::Op::new(Kind::Move(2), 0),
+                ir::Op::new(Kind::Add(3), 0),
+            ]),
+            0,
+        ));
+        let asm = asm_ops(&ops, &Config::default());
+
+        // The entry flush and the body-end flush.
+        assert!(asm.contains("addw\t$3, %bx"), "{asm}");
+        assert!(asm.contains("addw\t$2, %bx"), "{asm}");
+        // The body reads its cell through the folded displacement, while the
+        // rotated test reads the canonical cell it re-enters at.
+        assert!(asm.contains("addb\t$3, 2(%rbx,%r9)"), "{asm}");
+        assert!(asm.contains("cmpb\t$0, (%rbx,%r9)"), "{asm}");
+    }
+
+    #[test]
+    fn folded_muladd_targets_normalise_wrapped_offsets() {
+        let mut ops = alias_mul_add(vec![(1, 1)]);
+        ops.push(ir::Op::new(Kind::Move(5), 0));
+        // -1 (65535) and 0 relative to a pointer already 5 cells ahead.
+        ops.push(ir::Op::new(Kind::MulAdd(vec![(65_535, 1), (0, 1)]), 0));
+        let asm = asm_ops(&ops, &Config::default());
+
+        assert!(asm.contains("movzbl\t5(%rbx,%r9), %ecx"), "{asm}");
+        assert!(asm.contains("addb\t%cl, 4(%rbx,%r9)"), "{asm}");
+        assert!(asm.contains("addb\t%cl, 5(%rbx,%r9)"), "{asm}");
+        assert!(!asm.contains("65535("), "{asm}");
+    }
+
+    #[test]
+    fn scans_flush_the_folded_pointer_and_keep_their_own_steps() {
+        let mut ops = alias_mul_add(vec![(1, 1)]);
+        ops.push(ir::Op::new(Kind::Move(7), 0));
+        ops.push(ir::Op::new(
+            Kind::Scan {
+                stride: 1,
+                target: 0,
+            },
+            0,
+        ));
+        ops.push(ir::Op::new(Kind::Add(3), 0));
+        let asm = asm_ops(&ops, &Config::default());
+
+        // Flush at the scan boundary, then the scan addresses the canonical
+        // pointer and updates it itself.
+        assert!(asm.contains("addw\t$7, %bx"), "{asm}");
+        assert!(asm.contains("movdqu\t(%rbx,%r9), %xmm0"), "{asm}");
+        // The add after the scan starts from displacement zero again.
+        assert!(asm.contains("addb\t$3, (%rbx,%r9)"), "{asm}");
+    }
+
+    #[test]
+    fn folding_is_disabled_outside_the_untraced_aliased_full_tape() {
+        let ops = vec![ir::Op::new(Kind::Move(1), 0), ir::Op::new(Kind::Set(1), 0)];
+
+        // Full tape without enough `MulAdd` targets: no alias, no folding.
+        let plain = asm_ops(&ops, &Config::default());
+        assert!(plain.contains("addw\t$1, %bx"), "{plain}");
+        assert!(plain.contains("movb\t$1, (%rbx,%r9)"), "{plain}");
+        assert!(!plain.contains("movb\t$1, 1(%rbx,%r9)"), "{plain}");
+
+        // A narrow tape keeps the masked pointer and never folds.
+        let small_cfg = Config {
+            semantics: crate::config::Semantics {
+                tape_cells: 16,
+                ..crate::config::Semantics::default()
+            },
+            ..Config::default()
+        };
+        let small = asm_ops(&ops, &small_cfg);
+        assert!(small.contains("leal\t1(%rbx), %ebx"), "{small}");
+        assert!(small.contains("andl\t$15, %ebx"), "{small}");
+        assert!(small.contains("movb\t$1, (%rbx,%r9)"), "{small}");
+
+        // The tracer clobbers `r9`, so traced builds keep the absolute tape
+        // and emit the move directly.
+        let traced = asm_ops(&ops, &trace_cfg());
+        assert!(traced.contains("addw\t$1, %bx"), "{traced}");
+        assert!(traced.contains("movb\t$1, tape(%rbx)"), "{traced}");
+    }
+
+    #[test]
+    fn folding_is_gated_to_small_programs() {
+        // A small aliased program still folds: the three +5 moves collapse
+        // into a single +15 flush.
+        let mut folds = alias_mul_add(vec![(1, 1)]);
+        for _ in 0..3 {
+            folds.push(ir::Op::new(Kind::Move(5), 0));
+        }
+        folds.push(ir::Op::new(Kind::Move(200), 0));
+        assert!(crate::ir::count(&folds) <= FOLD_MAX_OPS);
+        let asm = asm_ops(&folds, &Config::default());
+        assert!(asm.contains("addw\t$15, %bx"), "{asm}");
+        assert!(!asm.contains("addw\t$5, %bx"), "{asm}");
+
+        // Over the cap: still aliased, but every move is emitted directly and
+        // no deferred displacement reaches a cell access.
+        let mut large = alias_mul_add(vec![(1, 1)]);
+        for _ in 0..FOLD_MAX_OPS {
+            large.push(ir::Op::new(Kind::Move(1), 0));
+        }
+        assert!(crate::ir::count(&large) > FOLD_MAX_OPS);
+        let asm = asm_ops(&large, &Config::default());
+        assert_eq!(asm.matches("addw\t$1, %bx").count(), FOLD_MAX_OPS, "{asm}");
+        assert!(!asm.contains("addw\t$4096, %bx"), "{asm}");
+        // The aliased MulAdd keeps canonical displacements when folding is off.
+        assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"), "{asm}");
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"), "{asm}");
     }
 }
