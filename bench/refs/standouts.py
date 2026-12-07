@@ -550,7 +550,9 @@ def run_bench(
     timeout: float,
     compile_timeout: float,
     reference_timeout: float,
+    only: set[str] | None = None,
     rebuild: bool = False,
+    refresh: bool = False,
 ) -> bool:
     work = HERE / ".work" / "bench"
     work.mkdir(parents=True, exist_ok=True)
@@ -562,6 +564,8 @@ def run_bench(
     ok = True
 
     for name, repo, relative, stdin, case_timeout in BENCH_CASES:
+        if only and name not in only:
+            continue
         source = (work.parent / "src" / repo / relative) if repo else (ROOT / relative)
         if not source.is_file():
             print(f"standouts: skipping {name} (missing {source})", file=sys.stderr)
@@ -581,10 +585,11 @@ def run_bench(
             if extra.is_file():
                 dep_paths.append(extra)
         deps = dependencies(dep_paths)
-        key = f"{name}|v3"
+        key = f"{name}|repeat={repeat}|v3"
         entry = cache.get(key)
         if (
             not rebuild
+            and not refresh
             and isinstance(entry, dict)
             and entry.get("machine") == machine
             and entry.get("compiler") == compiler_sha
@@ -1054,6 +1059,7 @@ def main() -> int:
     )
     parser.add_argument("--color", choices=["auto", "always", "never"], default="auto")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--only", default=None, help="comma-separated case names")
     parser.add_argument(
         "--compile-timeout",
         type=float,
@@ -1066,7 +1072,12 @@ def main() -> int:
         default=10.0,
         help="per-reference run cap (seconds); references are informational",
     )
-    parser.add_argument("--rebuild", action="store_true", help="ignore cached reference binaries")
+    parser.add_argument(
+        "--rebuild", action="store_true", help="recompile references and ignore cached results"
+    )
+    parser.add_argument(
+        "--refresh", action="store_true", help="re-run timings but reuse compiled binaries"
+    )
     parser.add_argument("--timeout", type=float, default=0.0, help="per-program cap; 0 disables")
     parser.add_argument("--json", default=None)
     options = parser.parse_args()
@@ -1140,7 +1151,9 @@ def main() -> int:
             timeout,
             options.compile_timeout,
             options.reference_timeout,
+            {name.strip() for name in options.only.split(",")} if options.only else None,
             options.rebuild,
+            options.refresh,
         )
         ok &= bench_ok
         render_bench(rows, options.table, color)

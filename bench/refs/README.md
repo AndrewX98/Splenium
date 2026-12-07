@@ -178,6 +178,47 @@ whole-program fold budget on programs it cannot fold (`mandelbrot`, `long`,
 `python3 bench/refs/standouts.py --mode bench --table all --rebuild` once to
 measure every entry again; afterwards the numbers are cached with the artifacts.
 
+### Getting more accurate numbers
+
+The default is one warmup run plus `REPEAT` timed runs per program.
+
+```sh
+make bench REPEAT=9 ARGS=--refresh      # median of 9 fresh runs
+make bench-speed REPEAT=9 ARGS=--refresh
+```
+
+- `REPEAT=N` changes the result-cache key, so it always takes fresh samples.
+- `ARGS=--refresh` re-runs the programs but reuses compiled binaries.
+  `--rebuild` recompiles everything as well (needed to re-measure compile time).
+- `--only loop,move` limits a run to named cases while tuning.
+- The cache key includes the compiler SHA-256, source content, machine and
+  repeat count, so a number can never come from another build.
+
+For lower variance, pin the benchmark to one core and raise its priority:
+
+```sh
+taskset -c 2 nice -n -20 make bench REPEAT=9 ARGS=--refresh
+```
+
+On a laptop, use the performance governor and AC power:
+
+```sh
+sudo cpupower frequency-set -g performance
+```
+
+Sub-millisecond cases (`hello`, `sierpinski`) are dominated by process startup
+and scheduling. For those, measure the generated binary directly with
+[`hyperfine`](https://github.com/sharkdp/hyperfine), which does its own warmup
+and outlier handling:
+
+```sh
+hyperfine --warmup 5 --min-runs 30 ./hello
+```
+
+Compile times are wall-clock and include writing temporary files. `--rebuild`
+measures them; running the compile twice and taking the second number avoids a
+cold page cache.
+
 What the numbers say:
 
 - `-O2` whole-program folding wins decisively on input-independent programs.

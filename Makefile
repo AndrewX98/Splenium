@@ -1,6 +1,7 @@
 BINARY := BrainFuck
 SOURCES := $(shell find src -name '*.rs') Cargo.toml
 REPEAT ?= 1
+ARGS ?=
 
 all: $(BINARY)
 
@@ -31,18 +32,18 @@ fuzz: $(BINARY)
 # esotope. One run collects all three; results are cached for the same compiler
 # binary and machine, so a rerun is instant.
 bench: $(BINARY)
-	python3 bench/refs/standouts.py --mode bench --table all --repeat $(REPEAT)
+	python3 bench/refs/standouts.py --mode bench --table all --repeat $(REPEAT) $(ARGS)
 
 # Each target prints one table, but the measurement pass is shared and cached,
 # so switching between them does not recompile or re-run anything.
 bench-speed: $(BINARY)
-	python3 bench/refs/standouts.py --mode bench --table speed --repeat $(REPEAT)
+	python3 bench/refs/standouts.py --mode bench --table speed --repeat $(REPEAT) $(ARGS)
 
 bench-size: $(BINARY)
-	python3 bench/refs/standouts.py --mode bench --table size --repeat $(REPEAT)
+	python3 bench/refs/standouts.py --mode bench --table size --repeat $(REPEAT) $(ARGS)
 
 bench-compile: $(BINARY)
-	python3 bench/refs/standouts.py --mode bench --table compile --repeat $(REPEAT)
+	python3 bench/refs/standouts.py --mode bench --table compile --repeat $(REPEAT) $(ARGS)
 
 # The local corpus in bench/ (compile time, size, run time, output hash).
 bench-corpus: $(BINARY)
