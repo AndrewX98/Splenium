@@ -92,10 +92,23 @@ impl Pass for Fold {
         let src = program.first().map(|op| op.src).unwrap_or(0);
         match simulate(&program, cfg, steps, deadline) {
             Some(output) if output.is_empty() => Vec::new(),
-            Some(output) => vec![Op::new(Kind::OutConst(output), src)],
-            None => program,
+            Some(output) if smaller_than_code(output.len(), &program) => {
+                vec![Op::new(Kind::OutConst(output), src)]
+            }
+            // The computation is constant, but its output blob would be larger
+            // than the code it replaces. Keep the (already optimized) program.
+            Some(_) | None => program,
         }
     }
+}
+
+/// Whether replacing `ops` with a constant blob of `output_len` bytes is a size
+/// win. The estimate is deliberately conservative (8 bytes per IR op plus the
+/// fixed runtime): folding is a runtime win first, but it should not make the
+/// binary bigger. `sierpinski` is the motivating case — 71 ops and 1,440 B of
+/// code that print 1,744 B, so its output blob would be larger than the code.
+fn smaller_than_code(output_len: usize, ops: &[Op]) -> bool {
+    output_len <= 80 + 8 * super::count(ops)
 }
 
 /// Whether any op, at any nesting depth, reads input.
@@ -353,6 +366,15 @@ mod tests {
         let folded =
             Fold::default().run(lowered("+++++[.-]", &Config::default()), &Config::default());
         assert_eq!(kinds(&folded), vec![Kind::OutConst(vec![5, 4, 3, 2, 1])]);
+    }
+
+    #[test]
+    fn keeps_code_when_the_output_blob_would_be_larger() {
+        // 71 ops of code can print more bytes than they occupy; emitting that
+        // output as `.rodata` would grow the binary, so the guard refuses.
+        assert!(!smaller_than_code(1_744, &ops(&"+".repeat(71))));
+        // Small outputs still fold: a 13-byte hello is far below the estimate.
+        assert!(smaller_than_code(13, &ops(&"+".repeat(46))));
     }
 
     #[test]
