@@ -224,6 +224,40 @@ fn scan_sites(ops: &[Op]) -> usize {
         })
         .sum()
 }
+
+/// Total number of `Out` sites, nested loops included.
+fn out_sites(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match &op.kind {
+            Kind::Out => 1,
+            Kind::Loop(body) => out_sites(body),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Stores of the constant zero, which can use a permanent zero register.
+fn zero_stores(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match &op.kind {
+            Kind::Clear | Kind::MulAdd(_) => 1,
+            Kind::Set(0) => 1,
+            Kind::Loop(body) => zero_stores(body),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Total number of `In` sites, nested loops included.
+fn in_sites(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match &op.kind {
+            Kind::In => 1,
+            Kind::Loop(body) => in_sites(body),
+            _ => 0,
+        })
+        .sum()
+}
 /// Largest IR for which deferred pointer folding is enabled.
 ///
 /// Folding removes `addw`s but makes cell accesses address `rbx + deferred`,
@@ -233,6 +267,15 @@ fn scan_sites(ops: &[Op]) -> usize {
 /// improve. On top of that, folded displacements are not worth any risk for
 /// big programs. The cutoff is the same 4,096-op size budget used elsewhere.
 const FOLD_MAX_OPS: usize = 4096;
+
+/// Folded programs above this IR size get their compact loop headers aligned.
+///
+/// Alignment only changes code placement, but the padding is not free. It pays
+/// on loop-heavy programs whose front end is the bottleneck (`mandelbrot`,
+/// ~2.3k ops) and costs size in small ones (`factor`, ~800 ops); keeping the
+/// threshold at half the folding budget aligns the former and leaves the
+/// latter byte-identical.
+const COMPACT_ALIGN_MIN_OPS: usize = FOLD_MAX_OPS / 2;
 
 /// Total number of `MulAdd` target stores in the program, nested loops
 /// included.
@@ -326,8 +369,41 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
     let scan_inline = scan_sites(module.ops) <= SCAN_INLINE_SITE_LIMIT
         && crate::ir::count(module.ops) <= LARGE_PROGRAM_OPS;
 
+    // A shared output routine pays for itself at four sites and up. Replacing
+    // the inline buffer check at thousands of sites shifts every later loop by
+    // up to 16 bytes each, so bulk-output programs also align the tight loop
+    // headers that dominate their run time.
+    let out_site_count = out_sites(module.ops);
+    let out_helper = !fold && cfg.trace.is_none() && out_site_count >= 4;
+    let bulk_out = out_helper && out_site_count >= 64;
+    // Two layout policies, each paid only where it pays:
+    //  * Bulk output replaces 21-byte inline sequences with 5-byte calls,
+    //    shifting every later loop; align the tight scan bodies (`16 B`).
+    //  * A folded program whose hot loops dominate the front end gets every
+    //    compact body (at most three IR ops, so at most one 32-byte fetch
+    //    window) aligned to `32 B`. Small folded programs (`factor`) and
+    //    aliased-but-unfolded ones (`awib-0.4`) keep the cheaper policy.
+    let align: u32 = if bulk_out { 4 } else { 0 };
+    let align_compact: u32 = if fold && crate::ir::count(module.ops) > COMPACT_ALIGN_MIN_OPS {
+        5
+    } else {
+        0
+    };
+    // `%r12` stays zero for `movb %r12b, cell` stores. It must be set after
+    // the alias prelude, which borrows it as the reserved mapping base.
+    let zero_reg = bulk_out && cfg.trace.is_none() && zero_stores(module.ops) > 4;
+    // A shared input routine trades a 38-byte inline block for a 5-byte call.
+    // Input-heavy programs pay a call per byte, so keep it for many sites.
+    let in_helper = bulk_out && !fold && in_sites(module.ops) >= 4;
+
     let mut emitter = Generator {
-        asm: prelude(uses_out, uses_in, tape_base, tape_alias),
+        asm: {
+            let mut text = prelude(uses_out, uses_in, tape_base, tape_alias);
+            if zero_reg {
+                text.push_str("\txorl\t%r12d, %r12d\t\t# zero register\n");
+            }
+            text
+        },
         next_label: 0,
         uses_out,
         uses_in,
@@ -337,11 +413,44 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         fold,
         deferred: 0,
         consts: Vec::new(),
+        out_helper,
+        align,
+        align_compact,
+        compact_moves: bulk_out,
+        zero_reg,
+        signed_imul: bulk_out,
+        in_helper,
     };
     emitter.emit_ops(module.ops, cfg, 0);
     emitter
         .asm
         .push_str(&epilogue(cfg.semantics.io_buffer_bytes, uses_out, uses_in));
+    if emitter.out_helper {
+        emitter.asm.push_str(
+            "\n# Load the current cell, buffer it, and flush when the buffer is full.\nout_cur:\n\tmovb\t(%rbx,%r9), %al\n\tmovb\t%al, (%r13)\n\tincq\t%r13\n\tcmpq\t%r10, %r13\n\tjne\t.Lout_cur_done\n\tcall\tflush_out\n.Lout_cur_done:\n\tret\n",
+        );
+    }
+    if emitter.in_helper {
+        let mut helper = String::from(
+            "\n# Read one byte into the current cell.\nin_cur:\n\tcmpq\t%r15, %r14\n\tjne\t.Lin_have\n",
+        );
+        if uses_out {
+            helper.push_str("\tcall\tflush_out\n");
+        }
+        helper.push_str(
+            "\tcall\trefill_in\n.Lin_have:\n\tcmpq\t%r15, %r14\n\tje\t.Lin_eof\n\tmovzbl\t(%r14), %eax\n\tincq\t%r14\n\tmovb\t%al, (%rbx,%r9)\n\tret\n.Lin_eof:\n",
+        );
+        if cfg.semantics.eof_value == 0 && emitter.zero_reg {
+            helper.push_str("\tmovb\t%r12b, (%rbx,%r9)\n");
+        } else {
+            helper.push_str(&format!(
+                "\tmovb\t${}, (%rbx,%r9)\n",
+                cfg.semantics.eof_value
+            ));
+        }
+        helper.push_str("\tret\n");
+        emitter.asm.push_str(&helper);
+    }
     if cfg.trace.is_some() {
         emitter.asm.push_str(&trace::routines(cfg));
     }
@@ -512,6 +621,33 @@ struct Generator {
     deferred: i32,
     /// Constant output blobs, in emission order, for the `.rodata` section.
     consts: Vec<Vec<u8>>,
+    /// Whether every `Out` site calls the shared `out_cur` routine.
+    out_helper: bool,
+    /// Alignment for tight loop headers, or zero to leave them alone.
+    align: u32,
+    /// Alignment for every compact loop body, or zero to leave them alone.
+    align_compact: u32,
+    /// Whether ±1 pointer steps use the one-byte-shorter `incw`/`decw`.
+    compact_moves: bool,
+    /// `%r12` is permanently zero and available as a store source.
+    zero_reg: bool,
+    /// Print multiply factors in signed form so gas picks the imm8 encoding.
+    signed_imul: bool,
+    /// Whether `In` sites call the shared `in_cur` routine.
+    in_helper: bool,
+}
+
+/// `imull` immediate for a wrapping multiply factor.
+///
+/// A factor above 127 is the same multiplication modulo 256 as its signed
+/// byte value, and gas picks the three-byte imm8 form only for the signed
+/// spelling.
+fn imul_imm(factor: u8, signed: bool) -> String {
+    if signed {
+        format!("imull\t${}, %ecx, %eax", factor as i8)
+    } else {
+        format!("imull\t${factor}, %ecx, %eax")
+    }
 }
 
 /// Wrap a logical pointer offset into a signed 16-bit displacement.
@@ -536,12 +672,29 @@ impl Generator {
         label
     }
 
+    /// Pad the next instruction to the configured loop-header boundary.
+    ///
+    /// Only emitted after the entry `jmp` and before the loop `top` label, so
+    /// the padding is unreachable: the entry jump and the back edge both skip
+    /// it. It changes placement only.
+    fn align_here(&mut self, depth: usize) {
+        if self.align > 0 {
+            let text = format!(".p2align {}", self.align);
+            self.line(depth, &text);
+        }
+    }
+
     fn line(&mut self, depth: usize, text: &str) {
         for _ in 0..depth {
             self.asm.push('\t');
         }
         self.asm.push_str(text);
         self.asm.push('\n');
+    }
+
+    /// Source operand for a store of zero: the zero register when available.
+    fn zero(&self) -> &'static str {
+        if self.zero_reg { "%r12b" } else { "$0" }
     }
 
     /// Address the cell `ptr` points at.
@@ -609,6 +762,12 @@ impl Generator {
                     self.flush(depth);
                 }
                 self.deferred = canonical_disp(self.deferred + delta);
+            } else if self.compact_moves && delta == 1 {
+                // One byte shorter than `addw $1`, and the 16-bit increment
+                // wraps at 65,536 exactly like the tape mask.
+                self.line(depth, "incw\t%bx");
+            } else if self.compact_moves && delta == -1 {
+                self.line(depth, "decw\t%bx");
             } else {
                 // On a full 65,536-cell tape `ebx` only ever holds 0..65535, so
                 // a 16-bit add wraps exactly like the mask.
@@ -632,6 +791,16 @@ impl Generator {
             // enters `top` with that same canonical state.
             self.flush(depth);
             self.line(depth, &format!("jmp\t{test}"));
+            // Wide scans (`[>>>>>>]`) stay ordinary loops and are usually the
+            // hottest loops in an interpreter; align just these tight bodies,
+            // not every loop, so the padding is paid where it matters.
+            if body.len() == 1 && matches!(body[0].kind, Kind::Move(_)) {
+                self.align_here(depth);
+            }
+            if self.align_compact > 0 && body.len() <= 3 {
+                let text = format!(".p2align {}", self.align_compact);
+                self.line(depth, &text);
+            }
             self.line(depth, &format!("{top}:"));
             self.emit_ops(body, cfg, depth);
             self.flush(depth);
@@ -707,6 +876,7 @@ impl Generator {
         let top = self.label();
         let test = self.label();
         self.line(depth, &format!("jmp\t{test}"));
+        self.align_here(depth);
         self.line(depth, &format!("{top}:"));
         self.emit_pointer_step(stride, cfg, depth);
         self.line(depth, &format!("{test}:"));
@@ -915,11 +1085,16 @@ impl Generator {
                     self.line(depth, &text);
                 }
                 Kind::Set(value) => {
-                    let text = format!("movb\t${value}, {}", self.cell("%rbx"));
+                    let source = if *value == 0 {
+                        self.zero().to_string()
+                    } else {
+                        format!("${value}")
+                    };
+                    let text = format!("movb\t{source}, {}", self.cell("%rbx"));
                     self.line(depth, &text);
                 }
                 Kind::Clear => {
-                    let text = format!("movb\t$0, {}", self.cell("%rbx"));
+                    let text = format!("movb\t{}, {}", self.zero(), self.cell("%rbx"));
                     self.line(depth, &text);
                 }
                 Kind::Move(delta) => {
@@ -942,14 +1117,20 @@ impl Generator {
                             let target = format!("{disp}(%rbx,%r9)");
                             if *factor == 1 {
                                 self.line(depth, &format!("addb\t%cl, {target}"));
+                            } else if self.signed_imul && *factor == 255 {
+                                // `-1`: one byte shorter than multiply + add.
+                                self.line(depth, &format!("subb\t%cl, {target}"));
                             } else {
-                                let text = format!("imull\t${factor}, %ecx, %eax");
+                                let text = imul_imm(*factor, self.signed_imul);
                                 self.line(depth, &text);
                                 self.line(depth, &format!("addb\t%al, {target}"));
                             }
                         }
                         // Only after every target has read the original value.
-                        self.line(depth, &format!("movb\t$0, {source}\t# clear source"));
+                        self.line(
+                            depth,
+                            &format!("movb\t{}, {source}\t# clear source", self.zero()),
+                        );
                     } else {
                         let text = format!("movzbl\t{}, %ecx", self.cell("%rbx"));
                         self.line(depth, &text);
@@ -967,13 +1148,15 @@ impl Generator {
                             let target = self.cell("%rdx");
                             if *factor == 1 {
                                 self.line(depth, &format!("addb\t%cl, {target}"));
+                            } else if self.signed_imul && *factor == 255 {
+                                self.line(depth, &format!("subb\t%cl, {target}"));
                             } else {
-                                let text = format!("imull\t${factor}, %ecx, %eax");
+                                let text = imul_imm(*factor, self.signed_imul);
                                 self.line(depth, &text);
                                 self.line(depth, &format!("addb\t%al, {target}"));
                             }
                         }
-                        let text = format!("movb\t$0, {}", self.cell("%rbx"));
+                        let text = format!("movb\t{}, {}", self.zero(), self.cell("%rbx"));
                         self.line(depth, &text);
                     }
                 }
@@ -1024,15 +1207,19 @@ impl Generator {
                 // %rbx and %r9, so a folded displacement may safely stay
                 // pending across any of the I/O operations.
                 Kind::Out => {
-                    let skip = self.label();
-                    let text = format!("movb\t{}, %al", self.cell("%rbx"));
-                    self.line(depth, &text);
-                    self.line(depth, "movb\t%al, (%r13)");
-                    self.line(depth, "incq\t%r13");
-                    self.line(depth, "cmpq\t%r10, %r13");
-                    self.line(depth, &format!("jne\t{skip}"));
-                    self.line(depth, "call\tflush_out");
-                    self.line(depth, &format!("{skip}:"));
+                    if self.out_helper {
+                        self.line(depth, "call\tout_cur");
+                    } else {
+                        let skip = self.label();
+                        let text = format!("movb\t{}, %al", self.cell("%rbx"));
+                        self.line(depth, &text);
+                        self.line(depth, "movb\t%al, (%r13)");
+                        self.line(depth, "incq\t%r13");
+                        self.line(depth, "cmpq\t%r10, %r13");
+                        self.line(depth, &format!("jne\t{skip}"));
+                        self.line(depth, "call\tflush_out");
+                        self.line(depth, &format!("{skip}:"));
+                    }
                 }
                 Kind::OutConst(bytes) => {
                     // Any buffered `Out` bytes must reach stdout before this
@@ -1060,39 +1247,44 @@ impl Generator {
                     self.line(depth, &format!("{done}:"));
                 }
                 Kind::In => {
-                    let buffered = self.label();
-                    let store = self.label();
-                    self.line(depth, "cmpq\t%r15, %r14");
-                    self.line(depth, &format!("jne\t{buffered}"));
-                    // About to block on the terminal: show whatever the program
-                    // has printed so far, or an interactive program looks dead.
-                    // Without output there is no flush helper and nothing to show.
-                    if self.uses_out {
-                        self.line(depth, "call\tflush_out");
-                    }
-                    self.line(depth, "call\trefill_in");
-                    self.line(depth, &format!("{buffered}:"));
-                    self.line(depth, "cmpq\t%r15, %r14");
-                    self.line(depth, &format!("je\t{store}"));
-                    self.line(depth, "movzbl\t(%r14), %eax");
-                    self.line(depth, "incq\t%r14");
-                    let text = format!("movb\t%al, {}", self.cell("%rbx"));
-                    self.line(depth, &text);
-                    let done = self.label();
-                    self.line(depth, &format!("jmp\t{done}"));
-                    self.line(depth, &format!("{store}:"));
-                    if cfg.semantics.eof_value == 0 {
-                        let text = format!("movb\t$0, {}\t# EOF", self.cell("%rbx"));
-                        self.line(depth, &text);
+                    if self.in_helper {
+                        self.line(depth, "call\tin_cur");
                     } else {
-                        let text = format!(
-                            "movb\t${}, {}\t# EOF",
-                            cfg.semantics.eof_value,
-                            self.cell("%rbx")
-                        );
+                        let buffered = self.label();
+                        let store = self.label();
+                        self.line(depth, "cmpq\t%r15, %r14");
+                        self.line(depth, &format!("jne\t{buffered}"));
+                        // About to block on the terminal: show whatever the program
+                        // has printed so far, or an interactive program looks dead.
+                        // Without output there is no flush helper and nothing to show.
+                        if self.uses_out {
+                            self.line(depth, "call\tflush_out");
+                        }
+                        self.line(depth, "call\trefill_in");
+                        self.line(depth, &format!("{buffered}:"));
+                        self.line(depth, "cmpq\t%r15, %r14");
+                        self.line(depth, &format!("je\t{store}"));
+                        self.line(depth, "movzbl\t(%r14), %eax");
+                        self.line(depth, "incq\t%r14");
+                        let text = format!("movb\t%al, {}", self.cell("%rbx"));
                         self.line(depth, &text);
+                        let done = self.label();
+                        self.line(depth, &format!("jmp\t{done}"));
+                        self.line(depth, &format!("{store}:"));
+                        if cfg.semantics.eof_value == 0 {
+                            let text =
+                                format!("movb\t{}, {}\t# EOF", self.zero(), self.cell("%rbx"));
+                            self.line(depth, &text);
+                        } else {
+                            let text = format!(
+                                "movb\t${}, {}\t# EOF",
+                                cfg.semantics.eof_value,
+                                self.cell("%rbx")
+                            );
+                            self.line(depth, &text);
+                        }
+                        self.line(depth, &format!("{done}:"));
                     }
-                    self.line(depth, &format!("{done}:"));
                 }
                 Kind::Loop(body) => {
                     self.emit_loop(op.src, body, cfg, depth);
@@ -2012,5 +2204,180 @@ mod tests {
         // The aliased MulAdd keeps canonical displacements when folding is off.
         assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"), "{asm}");
         assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"), "{asm}");
+    }
+
+    /// `count` output sites, enough to select the shared output routine.
+    fn repeated_out(count: usize) -> Vec<ir::Op> {
+        (0..count).map(|_| ir::Op::new(Kind::Out, 0)).collect()
+    }
+
+    /// A bulk-output program: enough `Out` sites for every size gate, with
+    /// `extra` appended at the end.
+    fn bulk_ops(mut extra: Vec<ir::Op>) -> Vec<ir::Op> {
+        let mut ops = repeated_out(64);
+        ops.append(&mut extra);
+        ops
+    }
+
+    #[test]
+    fn shared_output_helper_is_emitted_once() {
+        let asm = asm_ops(&repeated_out(70), &Config::default());
+
+        assert_eq!(asm.matches("out_cur:").count(), 1, "{asm}");
+        assert_eq!(asm.matches("call\tout_cur").count(), 70, "{asm}");
+        // Only the helper performs the inline load/store/count sequence.
+        assert_eq!(asm.matches("movb\t%al, (%r13)").count(), 1, "{asm}");
+        assert_eq!(asm.matches("cmpq\t%r10, %r13").count(), 1, "{asm}");
+        // One flush inside the helper, one at exit.
+        assert_eq!(asm.matches("call\tflush_out").count(), 2, "{asm}");
+        assert!(asm.contains(".Lout_cur_done:"), "{asm}");
+    }
+
+    #[test]
+    fn output_helper_needs_four_sites() {
+        let three = asm_ops(&repeated_out(3), &Config::default());
+        assert!(!three.contains("out_cur:"), "{three}");
+        assert_eq!(three.matches("movb\t%al, (%r13)").count(), 3, "{three}");
+
+        let four = asm_ops(&repeated_out(4), &Config::default());
+        assert_eq!(four.matches("out_cur:").count(), 1, "{four}");
+        assert_eq!(four.matches("call\tout_cur").count(), 4, "{four}");
+    }
+
+    #[test]
+    fn tracing_keeps_the_inline_output_path() {
+        let asm = asm_ops(&repeated_out(70), &trace_cfg());
+
+        assert!(!asm.contains("out_cur:"), "{asm}");
+        assert_eq!(asm.matches("movb\ttape(%rbx), %al").count(), 70, "{asm}");
+        assert_eq!(asm.matches("movb\t%al, (%r13)").count(), 70, "{asm}");
+    }
+
+    #[test]
+    fn shared_input_helper_is_gated_to_four_sites() {
+        let mut three = repeated_out(64);
+        three.extend((0..3).map(|_| ir::Op::new(Kind::In, 0)));
+        let three = asm_ops(&three, &Config::default());
+        assert!(!three.contains("in_cur:"), "{three}");
+        assert_eq!(three.matches("call\trefill_in").count(), 3, "{three}");
+
+        let mut four = repeated_out(64);
+        four.extend((0..4).map(|_| ir::Op::new(Kind::In, 0)));
+        let four = asm_ops(&four, &Config::default());
+        assert_eq!(four.matches("in_cur:").count(), 1, "{four}");
+        assert_eq!(four.matches("call\tin_cur").count(), 4, "{four}");
+        assert_eq!(four.matches("call\trefill_in").count(), 1, "{four}");
+        // The helper stores through the same canonical cell form and returns.
+        assert!(four.contains("\tmovb\t%al, (%rbx,%r9)\n\tret\n"), "{four}");
+
+        // Four input sites alone are not enough: cat-shaped programs keep the
+        // inline read because they have no bulk-output gate.
+        let mut inline = (0..4).map(|_| ir::Op::new(Kind::In, 0)).collect::<Vec<_>>();
+        inline.push(ir::Op::new(Kind::Out, 0));
+        let inline = asm_ops(&inline, &Config::default());
+        assert!(!inline.contains("in_cur:"), "{inline}");
+    }
+
+    #[test]
+    fn compact_pointer_steps_are_gated_to_bulk_output() {
+        let small = asm_ops(
+            &[
+                ir::Op::new(Kind::Move(1), 0),
+                ir::Op::new(Kind::Move(65535), 0),
+            ],
+            &Config::default(),
+        );
+        assert!(small.contains("addw\t$1, %bx"), "{small}");
+        assert!(small.contains("addw\t$-1, %bx"), "{small}");
+        assert!(!small.contains("incw"), "{small}");
+        assert!(!small.contains("decw"), "{small}");
+
+        let bulk = asm_ops(
+            &bulk_ops(vec![
+                ir::Op::new(Kind::Move(1), 0),
+                ir::Op::new(Kind::Move(65535), 0),
+            ]),
+            &Config::default(),
+        );
+        assert!(bulk.contains("incw\t%bx"), "{bulk}");
+        assert!(bulk.contains("decw\t%bx"), "{bulk}");
+        assert!(!bulk.contains("addw\t$1, %bx"), "{bulk}");
+    }
+
+    #[test]
+    fn zero_register_is_gated_to_bulk_untraced_builds() {
+        let stores = vec![
+            ir::Op::new(Kind::Clear, 0),
+            ir::Op::new(Kind::Clear, 0),
+            ir::Op::new(Kind::Clear, 0),
+            ir::Op::new(Kind::Clear, 0),
+            ir::Op::new(Kind::Clear, 0),
+            ir::Op::new(Kind::Set(0), 0),
+        ];
+
+        let bulk = asm_ops(&bulk_ops(stores.clone()), &Config::default());
+        assert!(bulk.contains("xorl\t%r12d, %r12d"), "{bulk}");
+        assert_eq!(bulk.matches("movb\t%r12b, (%rbx,%r9)").count(), 6, "{bulk}");
+        assert!(!bulk.contains("movb\t$0, (%rbx,%r9)"), "{bulk}");
+
+        let small = asm_ops(&stores, &Config::default());
+        assert!(!small.contains("xorl\t%r12d, %r12d"), "{small}");
+        assert_eq!(small.matches("movb\t$0, (%rbx,%r9)").count(), 6, "{small}");
+
+        // Traced builds use `%r12` as the source offset, so the zero register
+        // must stay off even when the program has bulk output.
+        let traced = asm_ops(&bulk_ops(stores), &trace_cfg());
+        assert!(!traced.contains("xorl\t%r12d, %r12d"), "{traced}");
+    }
+
+    #[test]
+    fn zero_register_is_initialised_after_the_alias_prelude() {
+        // Alias, no folding (over the op budget), bulk output and enough zero
+        // stores: the only case where both features are active at once.
+        let mut ops = repeated_out(64);
+        ops.extend((0..5).map(|_| ir::Op::new(Kind::Clear, 0)));
+        ops.extend(alias_mul_add(vec![(1, 1)]));
+        ops.extend((0..FOLD_MAX_OPS).map(|_| ir::Op::new(Kind::Move(1), 0)));
+        let asm = asm_ops(&ops, &Config::default());
+
+        assert!(asm.contains(".Ltape_setup_done:"), "{asm}");
+        assert!(asm.contains("xorl\t%r12d, %r12d"), "{asm}");
+        let done = asm.find(".Ltape_setup_done:").unwrap();
+        let zero = asm.find("xorl\t%r12d, %r12d").unwrap();
+        assert!(done < zero, "zeroing must follow the alias setup:\n{asm}");
+        // The prelude still uses `r12` as its reserved base before zeroing it.
+        assert!(asm.find("movq\t%r12, %r9").unwrap() < zero, "{asm}");
+    }
+
+    #[test]
+    fn signed_multiply_immediates_are_gated_and_wrap_mod_256() {
+        let moves = vec![(1, 128), (2, 249), (3, 255)];
+        let extra = vec![
+            ir::Op::new(Kind::Set(3), 0),
+            ir::Op::new(Kind::MulAdd(moves.clone()), 0),
+        ];
+
+        let bulk = asm_ops(&bulk_ops(extra.clone()), &Config::default());
+        assert!(bulk.contains("imull\t$-128, %ecx, %eax"), "{bulk}");
+        assert!(bulk.contains("imull\t$-7, %ecx, %eax"), "{bulk}");
+        assert!(bulk.contains("subb\t%cl, "), "{bulk}");
+        assert!(!bulk.contains("imull\t$128"), "{bulk}");
+        assert!(!bulk.contains("imull\t$249"), "{bulk}");
+
+        let small = asm_ops(&extra, &Config::default());
+        assert!(small.contains("imull\t$128, %ecx, %eax"), "{small}");
+        assert!(small.contains("imull\t$249, %ecx, %eax"), "{small}");
+        assert!(small.contains("imull\t$255, %ecx, %eax"), "{small}");
+        assert!(!small.contains("subb\t%cl, "), "{small}");
+
+        // Sign-extending the immediate changes the product by a multiple of
+        // 256, so the low byte -- the only one `addb` observes -- is identical.
+        for factor in 0..=255u8 {
+            for value in 0..=255u32 {
+                let signed = (i32::from(factor as i8) * value as i32) as u8;
+                let unsigned = (i32::from(factor) * value as i32) as u8;
+                assert_eq!(signed, unsigned, "factor {factor}, value {value}");
+            }
+        }
     }
 }
