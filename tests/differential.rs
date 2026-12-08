@@ -12,8 +12,8 @@ mod common;
 
 use common::{Scratch, compile_in, compile_with, run, toolchain_available};
 
-use brainfuck::Semantics;
 use brainfuck::interp;
+use brainfuck::{Config, Semantics};
 
 const STEP_BUDGET: u64 = interp::DEFAULT_STEP_BUDGET;
 const CASES: u32 = 120;
@@ -334,6 +334,118 @@ fn terminating_scans_match_the_interpreter() {
                 "tape {tape}, case {index}: program {program:?} diverged"
             );
         }
+    }
+}
+
+/// The whole-nest summary is an exhaustive transform: it enumerates all 256
+/// control bytes at compile time. Prove the emitted binary agrees with the
+/// independent interpreter for every one of them, byte for byte, on the exact
+/// `factor.b` line-77 cascade (which has a carry into cell 10 for values ≥ 11).
+#[test]
+fn summarized_nest_matches_the_interpreter_for_every_control_value() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+
+    // Lines 77-78 of the pinned factor.b, verbatim.
+    let cascade = "[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<
+        [++++++++++[+>-<]>>>>>>>>>>-<<<<<<<<<<]]]]]]]]]]]";
+    // Read the control value, run the nest, then show control and the first
+    // eleven neighbours so every table entry is observable.
+    let mut source = format!(",{cascade}.");
+    for _ in 0..11 {
+        source.push_str(">.");
+    }
+
+    let dir = Scratch::new("nest_summary");
+
+    // The full tape uses the aliased/absolute addressing path; the narrow tapes
+    // exercise the `leal`+mask pointer arithmetic in the table arm.
+    for tape in [16u32, 32, 65_536] {
+        let semantics = Semantics {
+            tape_cells: tape,
+            ..Semantics::default()
+        };
+        let flag = format!("--tape-cells={tape}");
+        let exe = compile_with(&dir, &format!("nest_{tape}"), &source, &["-O1", &flag]);
+
+        // The property test is only a proof of the summary if this exact shape
+        // actually reaches `TableAdd` on this tape size.
+        let cfg = Config {
+            semantics,
+            ..Config::default()
+        };
+        let program = brainfuck::ir::build(&source, &cfg).expect("balanced program");
+        assert!(
+            program
+                .iter()
+                .any(|op| matches!(op.kind, brainfuck::ir::Kind::TableAdd(_))),
+            "tape {tape}: the cascade was not summarized"
+        );
+
+        for value in 0u8..=255 {
+            let expected = interp::run(&source, &[value], &semantics, 1_000_000)
+                .expect("the source is balanced")
+                .expect("the cascade terminates for every control byte");
+
+            let (stdout, stderr, code) = run(&exe, &[value]);
+            assert_eq!(stderr, "", "tape {tape}, control {value}");
+            assert_eq!(code, 0, "tape {tape}, control {value}");
+            assert_eq!(
+                stdout, expected,
+                "tape {tape}, control {value}: summarized binary diverged from the interpreter"
+            );
+        }
+    }
+}
+
+/// The same exhaustive check on the aliased full-tape path. A leading loop
+/// lowers to a `MulAdd` with enough targets to select the four-copy tape alias,
+/// so the summarized cascade's table loads use plain signed displacements. Its
+/// target cells also start non-zero, proving the delta tables do not depend on
+/// their initial values.
+#[test]
+fn summarized_nest_matches_the_interpreter_on_the_aliased_tape() {
+    if !toolchain_available() {
+        eprintln!("skipping: `as`/`ld` not found");
+        return;
+    }
+
+    let cascade = "[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<
+        [++++++++++[+>-<]>>>>>>>>>>-<<<<<<<<<<]]]]]]]]]]]";
+    // 40 `MulAdd` targets (the alias threshold) plus the cascade's tables.
+    let seed_body = format!("-{}{}", ">+".repeat(40), "<".repeat(40));
+    let mut source = format!(",[{seed_body}],{cascade}.");
+    for _ in 0..11 {
+        source.push_str(">.");
+    }
+
+    let program = brainfuck::ir::build(&source, &Config::default()).expect("balanced program");
+    assert!(
+        program
+            .iter()
+            .any(|op| matches!(op.kind, brainfuck::ir::Kind::TableAdd(_))),
+        "the cascade was not summarized"
+    );
+
+    let dir = Scratch::new("nest_summary_alias");
+    let exe = compile_with(&dir, "nest_alias", &source, &["-O1"]);
+    let semantics = Semantics::default();
+
+    for value in 0u8..=255 {
+        let input = [1u8, value];
+        let expected = interp::run(&source, &input, &semantics, 1_000_000)
+            .expect("the source is balanced")
+            .expect("the cascade terminates for every control byte");
+
+        let (stdout, stderr, code) = run(&exe, &input);
+        assert_eq!(stderr, "", "control {value}");
+        assert_eq!(code, 0, "control {value}");
+        assert_eq!(
+            stdout, expected,
+            "control {value}: aliased-tape summary diverged from the interpreter"
+        );
     }
 }
 
