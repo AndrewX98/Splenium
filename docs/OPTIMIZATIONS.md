@@ -5,7 +5,7 @@ optimization used by the pinned reference compilers, and a prioritized plan to
 make this compiler decisively faster than all of them.
 
 - Repository: `/home/andrew/Files/Code/BrainFuck`
-- Compiler state: `37630ae` (size-gated scans, deferred pointer folding, constant-trip folding, deep `-O2` fold, ELF trim, aliased tape)
+- Compiler state: `d4bf0ef` (whole-nest table summaries, shared I/O helpers, aligned tight loops, size-gated scans, deferred pointer folding, constant-trip folding, deep `-O2` fold, ELF trim, aliased tape)
 - References: `bench/refs/.work/src/{bf-llvm,esotope,bfopt}`, pinned in
   [`bench/refs/README.md`](../bench/refs/README.md)
 - Measured on: AMD Ryzen 5 PRO 4650U, Linux, Clang/LLVM 22
@@ -34,14 +34,20 @@ make this compiler decisively faster than all of them.
   instruction tracer.
 - Uses a size-focused release profile for the host compiler.
 
-Result: generated binaries are **936 B–17 KB** vs 16–32 KB for libc-linked
-references, and the compiler wins on `mandelbrot`, `sierpinski`, `cat`, startup
-and size.
+Result: generated binaries are **185 B–88.6 KB** and are the smallest on every
+benchmark; the compiler beats every reference on speed except `mandelbrot` at
+`-O1` (851 ms vs awib's 735 ms), and `-O2` folds `mandelbrot` to 0.5 ms.
 
-### The real gaps (verified, not assumed)
+### Gaps the roadmap was written against
 
-The reference comparison surfaces two *different* losses, and they need
-different fixes:
+> **Status (`d4bf0ef`):** the `loop`/`long` classes below are closed by the
+> `-O2` fold, `factor` now wins at 211 ms, `awib-0.4` is 30% smaller than
+> awib, and every binary is the smallest in its row. The one remaining speed
+> loss is `mandelbrot` at `-O1` (851 ms vs awib's 735 ms), which is front-end
+> and IPC bound rather than instruction-count bound.
+
+The reference comparison that drove this roadmap surfaced two *different*
+losses, and they needed different fixes:
 
 | program | mechanism of the reference win | evidence |
 |---|---|---|
@@ -98,6 +104,8 @@ Recent dominance work:
 | 4-way aliased tape + displaced `MulAdd` | `src/backend/x86_64.rs` | factor/mandelbrot ~5% faster, 3–7% smaller; gated by `MulAdd` target count so small programs keep the old path |
 | size-gated scan inlining | `src/backend/x86_64.rs` | above 64 `Scan` sites or 4,096 IR ops, scans use the compact scalar loop instead of the inlined SSE/block paths; `awib-0.4` 154,041 → 143,780 B, `dbfi` keeps the fast path |
 | deferred pointer folding | `src/backend/x86_64.rs` | on untraced full-tape aliased builds with ≤4,096 IR ops, intra-region `Move`s become disp8 cell displacements and flush once per loop or scan; `factor` 5,749 → 4,959 B and ~4% faster, `mandelbrot` 14,906 → 12,977 B |
+| whole-nest table summaries | `src/ir/opt.rs`, `src/backend/x86_64.rs` | a loop nest whose only external read is one control cell is simulated for all 256 values and replaced by 256-entry delta tables plus a zero-control fast path; gated to ≤4,096 IR ops; `factor` 410 → 211 ms, `dbfi` −4% |
+| shared I/O helpers + tight-loop alignment | `src/backend/x86_64.rs` | bulk-output programs call one 21-byte `out_cur` instead of inlining it at every `Out`, call `in_cur` above four input sites, and align tight loop headers (`body ≤ 3`) to recover the front-end loss from the moved loops; `awib-0.4` 143,780 → 88,584 B |
 
 ### 2.1 Front-end / parsing
 
