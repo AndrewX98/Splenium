@@ -1,0 +1,158 @@
+{
+  "schema": 1,
+  "recorded_at": "2026-12-08T17:18:51+00:00",
+  "label": null,
+  "notes": null,
+  "git": {
+    "ref": "HEAD",
+    "sha": "dfa2b7e070fda0b69da743830584ba5e4c454e1b",
+    "describe": "dfa2b7e",
+    "dirty": false
+  },
+  "harness": {
+    "sha": "dfa2b7e070fda0b69da743830584ba5e4c454e1b",
+    "dirty": false
+  },
+  "machine": {
+    "system": "Linux",
+    "release": "7.0.10-2-cachyos",
+    "machine": "x86_64",
+    "cpu": "AMD Ryzen 5 PRO 4650U with Radeon Graphics",
+    "nproc": 12,
+    "rustc": "rustc 1.99.0-nightly (0e29c21d9 2026-07-21)",
+    "cargo": "cargo 1.99.0-nightly (3efb1f477 2026-07-17)",
+    "as": "GNU assembler (GNU Binutils) 2.46.0",
+    "ld": "GNU ld (GNU Binutils) 2.46.0",
+    "machine_id": "3da7a6cd912ec08f"
+  },
+  "machine_id": "3da7a6cd912ec08f",
+  "compiler": {
+    "built_from": "dfa2b7e070fda0b69da743830584ba5e4c454e1b",
+    "dirty": false,
+    "size": 529424,
+    "sha256": "ba273ccad2aac7192dece8d466eb6686e7fdbfc1594edd71f4cc0471b030ae45"
+  },
+  "opt": "-O1",
+  "cases": [
+    {
+      "name": "empty",
+      "compile_s": 0.008272360995761119,
+      "ops": 0,
+      "size": 185,
+      "opt": "-O1",
+      "run_s": 0.0004121230012970045,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "noio",
+      "compile_s": 0.008828368998365477,
+      "ops": 0,
+      "size": 185,
+      "opt": "-O1",
+      "run_s": 0.00048082399734994397,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "out",
+      "compile_s": 0.008224211997003295,
+      "ops": 1,
+      "size": 230,
+      "opt": "-O1",
+      "run_s": 0.0005049329993198626,
+      "exit": 0,
+      "stdout_sha256": "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a"
+    },
+    {
+      "name": "in",
+      "compile_s": 0.0091419410018716,
+      "ops": 2,
+      "size": 298,
+      "opt": "-O1",
+      "run_s": 0.0005854479968547821,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "hello",
+      "compile_s": 0.010336706996895373,
+      "ops": 1,
+      "size": 242,
+      "opt": "-O1",
+      "run_s": 0.0005418700020527467,
+      "exit": 0,
+      "stdout_sha256": "03ba204e50d126e4674c005e04d82e84c21366780af1f43bd54a37816b6ab340"
+    },
+    {
+      "name": "cat",
+      "compile_s": 0.009285294996516313,
+      "ops": 4,
+      "size": 439,
+      "opt": "-O1",
+      "run_s": 0.0005581330042332411,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "fold",
+      "compile_s": 0.0366832810032065,
+      "ops": 0,
+      "size": 185,
+      "opt": "-O1",
+      "run_s": 0.0005558379998547025,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "loop",
+      "compile_s": 0.01050835799833294,
+      "ops": 0,
+      "size": 185,
+      "opt": "-O1",
+      "run_s": 0.0005348150007193908,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "move",
+      "compile_s": 0.050800785997125786,
+      "ops": 6,
+      "size": 227,
+      "opt": "-O1",
+      "run_s": 0.032903605002502445,
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "scan",
+      "compile_s": 0.031313922998378985,
+      "ops": 8018,
+      "size": 32523,
+      "opt": "-O1",
+      "run_s": 0.08993292700324673,
+      "exit": 0,
+      "stdout_sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+    },
+    {
+      "name": "tictactoe",
+      "compile_s": 0.02040893000230426,
+      "ops": 2767,
+      "size": 14971,
+      "opt": "-O1"
+    },
+    {
+      "name": "a134393",
+      "compile_s": 0.01551812300021993,
+      "ops": 1,
+      "size": 998,
+      "opt": "-O1"
+    }
+  ],
+  "totals": {
+    "case_count": 12,
+    "generated_size_bytes": 50668,
+    "compile_ms_median_of_cases": 10.508,
+    "run_geomean_ms": 1.316
+  }
+}
