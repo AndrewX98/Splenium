@@ -9,7 +9,7 @@
 //! offset of the earlier one, so the `-g` code pointer points at the first
 //! command that contributed to it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::fold::Fold;
 use super::{Kind, Op};
@@ -63,8 +63,276 @@ pub fn passes(level: OptLevel) -> PassManager {
             Box::new(ConstTrip),
             Box::new(Peephole),
             Box::new(Fold::default()),
+            // After folding: a program Fold can prove constant should still
+            // disappear entirely rather than run through a summary table.
+            Box::new(NestSummary),
         ]),
     }
+}
+
+/// Summarize a whole loop nest whose only read is its shared control cell.
+///
+/// Lowering fuses the innermost `[->+<]` into a `MulAdd` but leaves the
+/// enclosing loop levels as runtime loops, so a ten-deep unary copy/carry
+/// cascade still costs one test and a few writes per level. Every level tests
+/// the same cell and only adds to other cells, so the whole nest's effect is a
+/// function of that one byte: for each written cell, a 256-entry table of
+/// deltas. Replacing the nest with one [`Kind::TableAdd`] turns the cascade
+/// into a constant number of table lookups.
+///
+/// The tables are produced by exhaustively simulating the nest for every
+/// possible control byte on the actual tape semantics (8-bit wrapping cells, a
+/// circular tape). That is a proof, not a sample, *given* [`check`]'s static
+/// guarantee that the control cell is the only value read.
+pub struct NestSummary;
+
+/// Lower bound on the number of IR operations a nest must have before it is
+/// worth a table. Shorter nests are already cheap, and a table would trade a
+/// couple of fused ops for a load and extra code size.
+const NEST_MIN_OPS: usize = 8;
+
+/// Largest total table payload one nest may produce. Four kilobytes is enough
+/// for a handful of targets; beyond that the replacement would grow the binary
+/// more than the speedup is worth.
+const NEST_MAX_TABLE_BYTES: usize = 4096;
+
+/// Steps the whole-nest simulation may take, across all values and nests in one
+/// program. `factor`'s nine nests use about 0.3 M in total, so this only stops
+/// pathological programs from making compilation slow.
+const NEST_STEP_BUDGET: u64 = 2_000_000;
+
+/// IR op count above which whole nests are not summarized.
+///
+/// Large programs are usually interpreters or generated code. Their hot paths
+/// are spread over a lot of code, so the table growth and the layout shift cost
+/// more than a summarized nest saves; `awib-0.4` (14,767 ops) regresses ~15%
+/// without this gate. The cutoff matches the scan and pointer-folding budgets.
+const NEST_SUMMARY_MAX_OPS: usize = 4096;
+
+impl Pass for NestSummary {
+    fn name(&self) -> &'static str {
+        "nest-summary"
+    }
+
+    fn run(&self, program: Vec<Op>, cfg: &Config) -> Vec<Op> {
+        // The `-g` tracer maps every executed op back to a source command and
+        // snapshots the machine after it. A summarized nest has no per-iteration
+        // ops to trace, and a single `TableAdd` trace point would describe the
+        // whole nest instead of the individual loops. Disable the pass under
+        // tracing: keeping the real loops is honest and costs only debug speed.
+        if cfg.trace.is_some() {
+            return program;
+        }
+        if crate::ir::count(&program) > NEST_SUMMARY_MAX_OPS {
+            return program;
+        }
+        let mut budget = NEST_STEP_BUDGET;
+        rewrite(program, cfg, &mut budget)
+    }
+}
+
+fn rewrite(ops: Vec<Op>, cfg: &Config, budget: &mut u64) -> Vec<Op> {
+    ops.into_iter()
+        .map(|op| {
+            let src = op.src;
+            match op.kind {
+                Kind::Loop(body) => match summarize_nest(&body, cfg, budget) {
+                    Some(tables) if tables.is_empty() => Op::new(Kind::Clear, src),
+                    Some(tables) => Op::new(Kind::TableAdd(tables), src),
+                    None => Op::new(Kind::Loop(rewrite(body, cfg, budget)), src),
+                },
+                other => Op::new(other, src),
+            }
+        })
+        .collect()
+}
+
+fn count_ops(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match &op.kind {
+            Kind::Loop(body) => 1 + count_ops(body),
+            _ => 1,
+        })
+        .sum()
+}
+
+fn has_nested_loop(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op.kind, Kind::Loop(_)))
+}
+
+/// Check that a body is a control-only nest and return its net pointer move.
+///
+/// Every read must be the loop control itself: `MulAdd` and a nested loop are
+/// only allowed while the pointer is on the control cell. `Set`/`Clear` of a
+/// non-control cell would make its final value independent of its initial
+/// value, which a delta table can not express, so those are rejected too.
+///
+/// A nested loop's net pointer movement is checked before it is accepted, so a
+/// scan-like child (`[->>+<<]` style movement inside a loop) can not make its
+/// parent look control-only.
+fn check(ops: &[Op], mask: usize) -> Option<usize> {
+    let mut cur = 0usize;
+    for op in ops {
+        match &op.kind {
+            Kind::Add(_) => {}
+            Kind::Move(delta) => cur = (cur + usize::from(*delta)) & mask,
+            Kind::Set(_) | Kind::Clear => {
+                if cur != 0 {
+                    return None;
+                }
+            }
+            Kind::MulAdd(_) => {
+                if cur != 0 {
+                    return None;
+                }
+            }
+            Kind::Loop(body) => {
+                if cur != 0 {
+                    return None;
+                }
+                if check(body, mask)? != 0 {
+                    return None;
+                }
+            }
+            // I/O and scans are observable or read arbitrary cells, so a nest
+            // containing one is never a pure function of the control byte.
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// The exact tape model used to enumerate a nest's effect.
+struct Sim<'a> {
+    tape: Vec<u8>,
+    mask: usize,
+    cur: usize,
+    /// Cells written at least once, in first-touch order, across every value.
+    touched: Vec<u16>,
+    seen: Vec<bool>,
+    steps: u64,
+    budget: &'a mut u64,
+}
+
+impl Sim<'_> {
+    fn touch(&mut self, offset: usize) {
+        if !self.seen[offset] {
+            self.seen[offset] = true;
+            self.touched.push(offset as u16);
+        }
+    }
+
+    fn exec(&mut self, ops: &[Op]) -> Option<()> {
+        for op in ops {
+            self.steps += 1;
+            if self.steps > *self.budget {
+                return None;
+            }
+            let cur = self.cur;
+            match &op.kind {
+                Kind::Add(delta) => {
+                    self.touch(cur);
+                    self.tape[cur] = self.tape[cur].wrapping_add(*delta);
+                }
+                Kind::Move(delta) => self.cur = (cur + usize::from(*delta)) & self.mask,
+                Kind::Set(value) => {
+                    self.touch(cur);
+                    self.tape[cur] = *value;
+                }
+                Kind::Clear => {
+                    self.touch(cur);
+                    self.tape[cur] = 0;
+                }
+                Kind::MulAdd(targets) => {
+                    self.touch(cur);
+                    let value = self.tape[cur];
+                    for (offset, factor) in targets {
+                        let target = (cur + usize::from(*offset)) & self.mask;
+                        self.touch(target);
+                        self.tape[target] =
+                            self.tape[target].wrapping_add(value.wrapping_mul(*factor));
+                    }
+                    self.tape[cur] = 0;
+                }
+                Kind::Loop(body) => {
+                    while self.tape[self.cur] != 0 {
+                        self.steps += 1;
+                        if self.steps > *self.budget {
+                            return None;
+                        }
+                        self.exec(body)?;
+                    }
+                }
+                // `check` rejected these before any simulation started.
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+}
+
+fn summarize_nest(body: &[Op], cfg: &Config, budget: &mut u64) -> Option<Vec<(u16, Vec<u8>)>> {
+    if count_ops(body) < NEST_MIN_OPS || !has_nested_loop(body) {
+        return None;
+    }
+    let tape = cfg.semantics.tape_cells as usize;
+    let mask = tape - 1;
+    if check(body, mask)? != 0 {
+        return None;
+    }
+    let mut sim = Sim {
+        tape: vec![0u8; tape],
+        mask,
+        cur: 0,
+        touched: Vec::new(),
+        seen: vec![false; tape],
+        steps: 0,
+        budget,
+    };
+    let mut tables: BTreeMap<u16, [u8; 256]> = BTreeMap::new();
+    for value in 0u16..=255 {
+        sim.tape[0] = value as u8;
+        sim.cur = 0;
+        while sim.tape[0] != 0 {
+            sim.steps += 1;
+            if sim.steps > *sim.budget {
+                return None;
+            }
+            sim.exec(body)?;
+        }
+        // The replacement clears the control at the end; a nest that leaves it
+        // nonzero (or does not return the pointer) can not be expressed.
+        if sim.cur != 0 || sim.tape[0] != 0 {
+            return None;
+        }
+        // Existing entries need an explicit zero for values that did not touch
+        // them; new entries start zeroed and only record this value.
+        for (offset, table) in tables.iter_mut() {
+            table[value as usize] = sim.tape[*offset as usize];
+        }
+        for &offset in &sim.touched {
+            if offset == 0 || tables.contains_key(&offset) {
+                continue;
+            }
+            let mut table = [0u8; 256];
+            table[value as usize] = sim.tape[offset as usize];
+            tables.insert(offset, table);
+        }
+        for &offset in &sim.touched {
+            sim.tape[offset as usize] = 0;
+        }
+    }
+    let mut out: Vec<(u16, Vec<u8>)> = Vec::new();
+    for (offset, table) in tables {
+        if table.iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        out.push((offset, table.to_vec()));
+    }
+    if out.len() * 256 > NEST_MAX_TABLE_BYTES {
+        return None;
+    }
+    Some(out)
 }
 
 /// Local simplifications across an already-folded operation stream.
@@ -180,6 +448,13 @@ fn peephole(ops: Vec<Op>) -> Vec<Op> {
                 }
             }
             Kind::Loop(body) => out.push(Op::new(Kind::Loop(peephole(body)), src)),
+            Kind::TableAdd(tables) => {
+                // Produced after this pass runs, but treat it conservatively if
+                // the order ever changes: it reads the control and writes every
+                // target, so no earlier value-only write may be dropped or
+                // merged across it.
+                out.push(Op::new(Kind::TableAdd(tables), src));
+            }
             // A scan only reads cells and changes the pointer. It neither
             // reads nor writes the current cell's value, so no peephole rule
             // applies across it; pass it through untouched.
@@ -416,6 +691,23 @@ impl Abstract {
                     // The scan leaves the pointer at an unknown cell. Start a
                     // fresh frame relative to wherever it stopped.
                     self.reset_unknown();
+                    out.push(op.clone());
+                }
+                Kind::TableAdd(tables) => {
+                    // The summary reads the control and adds each table entry
+                    // to its target, then zeroes the control. Keep it opaque:
+                    // the values it writes depend on the control byte.
+                    let control = self.cur;
+                    for (offset, _) in tables {
+                        self.set(control + i64::from(*offset), None);
+                    }
+                    self.set(
+                        control,
+                        Some(KnownCell {
+                            value: 0,
+                            stable: true,
+                        }),
+                    );
                     out.push(op.clone());
                 }
                 Kind::Loop(body) => {
@@ -763,6 +1055,14 @@ mod tests {
                     }
                     cells[*ptr] = 0;
                 }
+                Kind::TableAdd(tables) => {
+                    let value = cells[*ptr];
+                    for (offset, table) in tables {
+                        let target = (*ptr + usize::from(*offset)) & mask;
+                        cells[target] = cells[target].wrapping_add(table[usize::from(value)]);
+                    }
+                    cells[*ptr] = 0;
+                }
                 Kind::Loop(body) => {
                     while cells[*ptr] != 0 {
                         execute(body, cells, ptr);
@@ -982,16 +1282,146 @@ mod tests {
         );
     }
 
+    /// The `[->+<[...]]` cascade from `factor.b` lines 77–78, verbatim. All
+    /// levels test the same cell and only add to neighbours.
+    const FACTOR_CASCADE: &str = "[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<[->+<
+        [++++++++++[+>-<]>>>>>>>>>>-<<<<<<<<<<]]]]]]]]]]]";
+
+    fn table_adds(ops: &[Op]) -> usize {
+        kinds(ops)
+            .iter()
+            .filter(|kind| matches!(kind, Kind::TableAdd(_)))
+            .count()
+    }
+
+    #[test]
+    fn summarizes_the_factor_unary_cascade() {
+        // The leading `,` keeps whole-program folding out of the way, so the
+        // nest reaches `NestSummary` as the real program's would.
+        let source = format!(",{FACTOR_CASCADE}.>.>.>.>.>.>.>.>.>.>.>.");
+        let program = crate::ir::build(&source, &Config::default()).unwrap();
+        let kinds = kinds(&program);
+        assert_eq!(table_adds(&program), 1, "{kinds:?}");
+        assert!(
+            !kinds.iter().any(|kind| matches!(kind, Kind::Loop(_))),
+            "the whole cascade was summarized: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn table_add_has_the_expected_carry() {
+        // Entered with 11, the line-77 cascade leaves 21 in cell 1 and -1 in
+        // cell 10. This pins the table's contents, not just its existence.
+        let source = format!(",{FACTOR_CASCADE}.>.>.>.>.>.>.>.>.>.>.>.");
+        let program = crate::ir::build(&source, &Config::default()).unwrap();
+        let tables: Vec<_> = program
+            .iter()
+            .filter_map(|op| match &op.kind {
+                Kind::TableAdd(tables) => Some(tables.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 1, "{program:?}");
+        let table = |offset: u16| {
+            tables[0]
+                .iter()
+                .find(|(off, _)| *off == offset)
+                .map(|(_, bytes)| bytes[11])
+                .unwrap_or(0)
+        };
+        assert_eq!(table(1), 21, "cell 1 for control 11");
+        assert_eq!(table(10), 255, "cell 10 for control 11");
+    }
+
+    #[test]
+    fn nest_summary_rejects_reads_of_a_side_cell() {
+        // `[->+<]` inside the outer body reads and clears cell 1, so the nest
+        // is not a function of the control byte alone.
+        let source = ",[>+[->+<]<]";
+        let program = crate::ir::build(source, &Config::default()).unwrap();
+        let kinds = kinds(&program);
+        assert_eq!(table_adds(&program), 0, "{kinds:?}");
+        assert!(kinds.iter().any(|kind| matches!(kind, Kind::Loop(_))));
+    }
+
+    #[test]
+    fn nest_summary_respects_the_large_program_gate() {
+        // A minimal control-only nest: the inner loop clears the control, so
+        // every outer level runs at most once per control value.
+        let nest = |src| {
+            Op::new(
+                Kind::Loop(vec![
+                    Op::new(Kind::Add(255), src),
+                    Op::new(Kind::Move(1), src),
+                    Op::new(Kind::Add(1), src),
+                    Op::new(Kind::Move(65535), src),
+                    Op::new(
+                        Kind::Loop(vec![
+                            Op::new(Kind::Add(255), src),
+                            Op::new(Kind::Move(1), src),
+                            Op::new(Kind::Add(1), src),
+                            Op::new(Kind::Move(65535), src),
+                            Op::new(Kind::MulAdd(vec![(1, 1)]), src),
+                        ]),
+                        src,
+                    ),
+                ]),
+                src,
+            )
+        };
+
+        let cfg = Config::default();
+        let mut program = vec![op(Kind::Add(1)), nest(0)];
+        let base = crate::ir::count(&program);
+        assert!(base < NEST_SUMMARY_MAX_OPS);
+        program.extend((0..NEST_SUMMARY_MAX_OPS - base).map(|_| op(Kind::Add(1))));
+
+        // Exactly at the budget the nest is still summarized.
+        assert_eq!(crate::ir::count(&program), NEST_SUMMARY_MAX_OPS);
+        let at_limit = NestSummary.run(program.clone(), &cfg);
+        assert_eq!(table_adds(&at_limit), 1, "{:?}", kinds(&at_limit));
+
+        // One op over and the whole pass is disabled.
+        program.push(op(Kind::Add(1)));
+        assert_eq!(crate::ir::count(&program), NEST_SUMMARY_MAX_OPS + 1);
+        let gated = NestSummary.run(program, &cfg);
+        assert_eq!(table_adds(&gated), 0, "gate must keep the runtime loop");
+        assert!(
+            kinds(&gated)
+                .iter()
+                .any(|kind| matches!(kind, Kind::Loop(_)))
+        );
+    }
+
+    #[test]
+    fn tracing_disables_nest_summary() {
+        // The tracer needs one snapshot per loop iteration; a summary would
+        // erase them. Keep the real loops, as documented on `NestSummary`.
+        let program = lowered_ops(&format!(",{FACTOR_CASCADE}"));
+        // First prove this lowered shape would otherwise be summarized, so the
+        // tracing assertion below is not vacuous.
+        let summarized = NestSummary.run(program.clone(), &Config::default());
+        assert_eq!(table_adds(&summarized), 1, "{:?}", kinds(&summarized));
+
+        let cfg = Config {
+            trace: Some(crate::config::Trace::default()),
+            ..Config::default()
+        };
+        let rewritten = NestSummary.run(program.clone(), &cfg);
+        assert_eq!(kinds(&rewritten), kinds(&program));
+        assert_eq!(table_adds(&rewritten), 0);
+    }
+
     #[test]
     fn o0_runs_no_passes() {
         assert_eq!(passes(OptLevel::O0).names().count(), 0);
         assert_eq!(
             passes(OptLevel::O1).names().collect::<Vec<_>>(),
-            ["peephole", "const-trip", "peephole", "fold"]
+            ["peephole", "const-trip", "peephole", "fold", "nest-summary"]
         );
         assert_eq!(
             passes(OptLevel::O2).names().collect::<Vec<_>>(),
-            ["peephole", "const-trip", "peephole", "fold"]
+            ["peephole", "const-trip", "peephole", "fold", "nest-summary"]
         );
     }
 

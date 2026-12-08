@@ -244,6 +244,7 @@ fn mul_add_targets(ops: &[Op]) -> usize {
     ops.iter()
         .map(|op| match &op.kind {
             Kind::MulAdd(moves) => moves.len(),
+            Kind::TableAdd(tables) => tables.len(),
             Kind::Loop(body) => mul_add_targets(body),
             _ => 0,
         })
@@ -976,6 +977,49 @@ impl Generator {
                         self.line(depth, &text);
                     }
                 }
+                Kind::TableAdd(tables) => {
+                    // The control value indexes every table; read it once,
+                    // before any target is written. `%ecx` holds it and `%r11`
+                    // the current table base on the non-aliased path.
+                    let source = self.cell("%rbx");
+                    self.line(depth, &format!("movzbl\t{source}, %ecx\t# control value"));
+                    // A zero control value means the original loop never ran,
+                    // so the whole nest is a no-op: skip the table loads and
+                    // the clear. Many call sites see zero most of the time.
+                    let skip = self.label();
+                    self.line(depth, "testb\t%cl, %cl");
+                    self.line(depth, &format!("je\t{skip}"));
+                    for (offset, table) in tables {
+                        let index = self.consts.len();
+                        self.consts.push(table.clone());
+                        if self.tape_alias {
+                            // The four-way alias makes the wrapped target a
+                            // signed displacement, exactly as for `MulAdd`.
+                            let disp = canonical_disp(i32::from(*offset as i16) + self.deferred);
+                            let target = format!("{disp}(%rbx,%r9)");
+                            // The binary is non-PIE, so the table label is a
+                            // 32-bit absolute displacement and needs no base
+                            // register or `leaq`.
+                            self.line(depth, &format!("movzbl\t.Lconst_{index}(,%rcx), %eax"));
+                            self.line(depth, &format!("addb\t%al, {target}"));
+                        } else {
+                            // Mirror `MulAdd`'s non-aliased pointer arithmetic.
+                            if mask == 0xFFFF {
+                                self.line(depth, "movl\t%ebx, %edx");
+                                self.line(depth, &format!("addw\t${}, %dx", *offset as i16));
+                            } else {
+                                self.line(depth, &format!("leal\t{}(%rbx), %edx", *offset as i16));
+                                self.line(depth, &format!("andl\t${mask}, %edx"));
+                            }
+                            let target = self.cell("%rdx");
+                            self.line(depth, &format!("leaq\t.Lconst_{index}(%rip), %r11"));
+                            self.line(depth, "movzbl\t(%r11,%rcx), %eax");
+                            self.line(depth, &format!("addb\t%al, {target}"));
+                        }
+                    }
+                    self.line(depth, &format!("movb\t$0, {source}\t# clear control"));
+                    self.line(depth, &format!("{skip}:"));
+                }
                 // `flush_out` (and `refill_in` in the `In` branch) preserve
                 // %rbx and %r9, so a folded displacement may safely stay
                 // pending across any of the I/O operations.
@@ -1359,6 +1403,50 @@ mod tests {
         let add = asm.find("addb\t%cl, 0(%rbx,%r9)").expect("in-place target");
         let clear = asm.find("movb\t$0, (%rbx,%r9)").expect("source clear");
         assert!(read < add && add < clear, "{asm}");
+    }
+
+    #[test]
+    fn table_add_has_a_zero_control_fast_path() {
+        // The hand-built op keeps the pass from replacing all-zero tables with
+        // a `Clear`; codegen must still show the intended shape.
+        let table = vec![0u8; 256];
+        let ops = vec![ir::Op::new(
+            Kind::TableAdd(vec![(1, table.clone()), (2, table)]),
+            0,
+        )];
+        let asm = asm_ops(&ops, &Config::default());
+
+        let read = asm.find("movzbl\t(%rbx,%r9), %ecx").expect("control read");
+        let test = asm.find("testb\t%cl, %cl").expect("zero test");
+        let branch = asm.find("je\t.Lprogram_0").expect("fast-path branch");
+        let load = asm.find("movzbl\t(%r11,%rcx), %eax").expect("table load");
+        let add = asm.find("addb\t%al, (%rdx,%r9)").expect("table add");
+        let clear = asm.find("movb\t$0, (%rbx,%r9)").expect("control clear");
+        assert!(
+            read < test && test < branch && branch < load && load < add && add < clear,
+            "{asm}"
+        );
+        assert!(asm.contains(".Lprogram_0:"));
+        assert!(
+            asm.contains("movl\t%ebx, %edx"),
+            "non-aliased target pointer"
+        );
+    }
+
+    #[test]
+    fn a_large_table_add_uses_the_aliased_tape() {
+        // Enough table targets to select the same four-way alias the `MulAdd`
+        // path uses; the target becomes a plain displacement.
+        let tables: Vec<(u16, Vec<u8>)> = (1..=MUL_ADD_ALIAS_THRESHOLD as u16)
+            .map(|offset| (offset, vec![0u8; 256]))
+            .collect();
+        let ops = vec![ir::Op::new(Kind::TableAdd(tables), 0)];
+        let asm = asm_ops(&ops, &Config::default());
+
+        assert!(asm.contains("movl\t$319, %eax"), "alias prelude selected");
+        assert!(asm.contains("movzbl\t.Lconst_0(,%rcx), %eax"));
+        assert!(asm.contains("addb\t%al, 1(%rbx,%r9)"));
+        assert!(!asm.contains("leaq\t.Lconst_0(%rip), %r11"));
     }
 
     #[test]

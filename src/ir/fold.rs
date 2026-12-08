@@ -94,7 +94,7 @@ impl Pass for Fold {
         };
         // Only run when the program is fully input-free: partial snapshots that
         // replay a prefix before an `In` are out of scope.
-        if contains_in(&program) {
+        if contains_in(&program) || contains_table(&program) {
             return program;
         }
         let src = program.first().map(|op| op.src).unwrap_or(0);
@@ -124,6 +124,19 @@ fn contains_in(ops: &[Op]) -> bool {
     ops.iter().any(|op| match &op.kind {
         Kind::In => true,
         Kind::Loop(body) => contains_in(body),
+        _ => false,
+    })
+}
+
+/// Whether any op is a summarized nest.
+///
+/// `Fold` runs before `NestSummary`, so this is only a defensive guard: whole-
+/// program folding could execute a `TableAdd`, but a summarized program is
+/// already fast and supporting it here would duplicate the table semantics.
+fn contains_table(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match &op.kind {
+        Kind::TableAdd(_) => true,
+        Kind::Loop(body) => contains_table(body),
         _ => false,
     })
 }
@@ -201,6 +214,7 @@ fn compile_into<'a>(ops: &'a [Op], code: &mut Vec<Inst<'a>>) {
             Kind::Set(value) => code.push(Inst::Set(*value)),
             Kind::Clear => code.push(Inst::Clear),
             Kind::MulAdd(moves) => code.push(Inst::MulAdd(moves)),
+            Kind::TableAdd(_) => unreachable!("folding skips table-summarized programs"),
             Kind::Out => code.push(Inst::Out),
             Kind::OutConst(bytes) => code.push(Inst::OutConst(bytes)),
             Kind::In => code.push(Inst::In),
@@ -512,6 +526,7 @@ impl ReferenceSimulator {
                 self.out.extend_from_slice(bytes);
             }
             Kind::In => return false,
+            Kind::TableAdd(_) => unreachable!("folding skips table-summarized programs"),
             Kind::Loop(_) => unreachable!("loops are handled by exec"),
         }
         true

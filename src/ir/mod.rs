@@ -60,6 +60,15 @@ pub enum Kind {
     /// For every `(offset, factor)`: `tape[cur + offset] += tape[cur] * factor`,
     /// then zero the current cell.
     MulAdd(Vec<(u16, u8)>),
+    /// For every `(offset, table)`: `tape[cur + offset] += table[tape[cur]]`,
+    /// then zero the current cell.
+    ///
+    /// Produced by summarizing a whole loop nest whose only read is its
+    /// control cell. Each table has 256 entries: entry `v` is the total change
+    /// the nest makes to that cell when entered with the control cell equal to
+    /// `v`. All tables are a pure function of that one byte, so the whole nest
+    /// becomes a single table lookup per target.
+    TableAdd(Vec<(u16, Vec<u8>)>),
     /// Zero the current cell (`[-]`, `[+]`, `[+++]`, ...).
     Clear,
     /// Write the current cell to stdout.
@@ -90,6 +99,7 @@ impl PartialEq for Kind {
             (Kind::Move(a), Kind::Move(b)) => a == b,
             (Kind::Set(a), Kind::Set(b)) => a == b,
             (Kind::MulAdd(a), Kind::MulAdd(b)) => a == b,
+            (Kind::TableAdd(a), Kind::TableAdd(b)) => a == b,
             (Kind::OutConst(a), Kind::OutConst(b)) => a == b,
             (Kind::Clear, Kind::Clear) | (Kind::Out, Kind::Out) | (Kind::In, Kind::In) => true,
             (Kind::Loop(a), Kind::Loop(b)) => {

@@ -330,8 +330,15 @@ fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
                 });
                 after_clearing = true;
             }
-            // I/O is observable, and a surviving loop was not folded.
-            Kind::Out | Kind::OutConst(_) | Kind::In | Kind::Loop(_) | Kind::Scan { .. } => {
+            // I/O is observable, and a surviving loop was not folded. Nest
+            // summaries are produced after lowering, so they can not appear
+            // here; reject them like any other unknown effect.
+            Kind::Out
+            | Kind::OutConst(_)
+            | Kind::In
+            | Kind::Loop(_)
+            | Kind::Scan { .. }
+            | Kind::TableAdd(_) => {
                 return None;
             }
         }
@@ -361,6 +368,7 @@ fn analyse_linear(ops: &[Op], cfg: &Config) -> Option<Kind> {
             Kind::Clear
             | Kind::Set(_)
             | Kind::MulAdd(_)
+            | Kind::TableAdd(_)
             | Kind::Out
             | Kind::OutConst(_)
             | Kind::In
