@@ -5,7 +5,7 @@ optimization used by the pinned reference compilers, and a prioritized plan to
 make this compiler decisively faster than all of them.
 
 - Repository: `/home/andrew/Files/Code/BrainFuck`
-- Compiler state: `240813c` (constant-trip folding, deep `-O2` fold, ELF trim, aliased tape merged)
+- Compiler state: `37630ae` (size-gated scans, deferred pointer folding, constant-trip folding, deep `-O2` fold, ELF trim, aliased tape)
 - References: `bench/refs/.work/src/{bf-llvm,esotope,bfopt}`, pinned in
   [`bench/refs/README.md`](../bench/refs/README.md)
 - Measured on: AMD Ryzen 5 PRO 4650U, Linux, Clang/LLVM 22
@@ -96,6 +96,8 @@ Recent dominance work:
 | deep `-O2` fold | `src/ir/fold.rs` | mandelbrot `-O2` folds to a 6.5 KB constant binary, 1.03 s → 0.4 ms |
 | ELF size trim | `src/backend/x86_64.rs`, `src/toolchain.rs` | removes the x86 used-note and section headers: −248 B everywhere, −534 B on tiny binaries |
 | 4-way aliased tape + displaced `MulAdd` | `src/backend/x86_64.rs` | factor/mandelbrot ~5% faster, 3–7% smaller; gated by `MulAdd` target count so small programs keep the old path |
+| size-gated scan inlining | `src/backend/x86_64.rs` | above 64 `Scan` sites or 4,096 IR ops, scans use the compact scalar loop instead of the inlined SSE/block paths; `awib-0.4` 154,041 → 143,780 B, `dbfi` keeps the fast path |
+| deferred pointer folding | `src/backend/x86_64.rs` | on untraced full-tape aliased builds with ≤4,096 IR ops, intra-region `Move`s become disp8 cell displacements and flush once per loop or scan; `factor` 5,749 → 4,959 B and ~4% faster, `mandelbrot` 14,906 → 12,977 B |
 
 ### 2.1 Front-end / parsing
 

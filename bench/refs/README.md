@@ -129,29 +129,29 @@ cache; `--reference-timeout` (default 5 s) caps a reference run, and
 
 | case | ours `-O1` | ours `-O2` | Tritium | awib + cc | bf-llvm | esotope + cc |
 |------|-----------:|-----------:|--------:|----------:|--------:|-------------:|
-| `hello` | 0.44 ms | **0.41 ms** | 2.14 ms | 1.44 ms | 1.26 ms | 1.23 ms |
-| `sierpinski` | **0.52 ms** | 0.53 ms | 1.92 ms | 1.09 ms | 1.42 ms | 1.07 ms |
-| `mandelbrot` | 1.03 s | 1.03 s | 892 ms | **739 ms** | 1.24 s | exit -11 |
-| `dbfi` | **1.08 s** | 1.11 s | 2.08 s | 2.11 s | 2.23 s | exit -11 |
-| `factor` | 448 ms | 450 ms | 416 ms | **237 ms** | 334 ms | exit -11 |
-| `hanoi` | 77 ms | 1.60 ms | 40 ms | 1.49 ms | **1.00 ms** ! | error |
-| `long` | 360 ms | **0.54 ms** | 18 ms | 31 ms | 31 ms | 736 ms |
-| `loop` | 369 ms | **0.55 ms** | 1.86 ms | 1.76 ms | 0.95 ms | 1.18 ms |
-| `awib-0.4` | **666 ms** | 686 ms | 685 ms | 801 ms | exit -11 | error |
+| `hello` | **0.46 ms** | 0.56 ms | 1.84 ms | 0.90 ms | 1.21 ms | 0.83 ms |
+| `sierpinski` | 0.49 ms | **0.48 ms** | 1.94 ms | 1.16 ms | 1.19 ms | 1.13 ms |
+| `mandelbrot` | 983 ms | **0.42 ms** | 891 ms | 737 ms | 1.23 s | exit -11 |
+| `dbfi` | **1.11 s** | 1.12 s | 2.08 s | 2.13 s | 2.27 s | exit -11 |
+| `factor` | 415 ms | 410 ms | 421 ms | **239 ms** | 338 ms | exit -11 |
+| `hanoi` | **0.38 ms** | 0.54 ms | 35.0 ms | 1.38 ms | 1.10 ms ! | error |
+| `long` | 360 ms | **0.50 ms** | 17.4 ms | 30.7 ms | 29.9 ms | 737 ms |
+| `loop` | 0.53 ms | **0.41 ms** | 1.35 ms | 1.96 ms | 0.93 ms | 1.20 ms |
+| `awib-0.4` | **661 ms** | 664 ms | 677 ms | 820 ms | exit -11 | error |
 
 **Size:**
 
-| case | ours | awib + cc | bf-llvm | esotope + cc |
-|------|-----:|----------:|--------:|-------------:|
-| `hello` | **776 B** | 16,056 B | 16,016 B | 16,040 B |
-| `sierpinski` | **1,424 B** | 16,064 B | 16,016 B | 16,088 B |
-| `mandelbrot` | 16,632 B | 32,448 B | 32,400 B | **15,872 B** ! |
-| `dbfi` | **3,216 B** | 16,200 B | 16,120 B | 16,152 B |
-| `factor` | **6,312 B** | 20,248 B | 20,168 B | 16,240 B |
-| `hanoi` | 60,312 B | **32,440 B** | 61,072 B | — |
-| `long` | **1,304 B** | 16,056 B | 16,016 B | 16,096 B |
-| `loop` | **840 B** | 15,832 B | 15,776 B | 15,800 B |
-| `awib-0.4` | 164,536 B | **126,800 B** | 147,192 B | — |
+| case | ours `-O1` | ours `-O2` | awib + cc | bf-llvm | esotope + cc |
+|------|-----------:|-----------:|----------:|--------:|-------------:|
+| `hello` | **242 B** | **242 B** | 16,056 B | 16,016 B | 16,040 B |
+| `sierpinski` | **862 B** | **862 B** | 16,064 B | 16,016 B | 16,088 B |
+| `mandelbrot` | 12,977 B | **6,469 B** | 32,448 B | 32,400 B | 15,872 B ! |
+| `dbfi` | **2,687 B** | **2,687 B** | 16,200 B | 16,120 B | 16,152 B ! |
+| `factor` | **4,959 B** | **4,959 B** | 20,248 B | 20,168 B | 16,240 B ! |
+| `hanoi` | **19,319 B** | **19,319 B** | 32,440 B | 61,072 B ! | — |
+| `long` | 769 B | **230 B** | 16,056 B | 16,016 B | 16,096 B |
+| `loop` | **185 B** | **185 B** | 15,832 B | 15,776 B | 15,800 B |
+| `awib-0.4` | 143,780 B | 143,780 B | **126,800 B** | 147,192 B ! | — |
 
 `!` marks a reference whose output differs from ours, or whose binary is not a
 valid comparison. `bf-llvm` is nondeterministic on `hanoi` (it writes past its
@@ -162,19 +162,19 @@ valid comparison. `bf-llvm` is nondeterministic on `hanoi` (it writes past its
 
 | case | ours `-O1` | ours `-O2` | awib + cc | bf-llvm | esotope + cc |
 |------|-----------:|-----------:|----------:|--------:|-------------:|
-| `hello` | 12.5 ms | **10.5 ms** | 107 ms | 134 ms | 94 ms |
-| `sierpinski` | 10.1 ms | **9.7 ms** | 118 ms | 134 ms | 129 ms |
-| `mandelbrot` | **81 ms** | 10.0 s | 1.33 s | 1.57 s | 219 ms |
-| `dbfi` | 13.2 ms | **11.5 ms** | 150 ms | 175 ms | 107 ms |
-| `factor` | **14.0 ms** | 16.9 ms | 405 ms | 352 ms | 129 ms |
-| `hanoi` | **96 ms** | 612 ms | 4.39 s | 8.70 s | 277 ms |
-| `long` | **68 ms** | 5.37 s | 103 ms | 111 ms | 169 ms |
-| `loop` | **58 ms** | 2.32 s | 102 ms | 122 ms | 123 ms |
-| `awib-0.4` | **84 ms** | 86 ms | 33.5 s | 25.8 s | — |
+| `hello` | 11.0 ms | **8.9 ms** | 107 ms | 134 ms | 94 ms |
+| `sierpinski` | 9.8 ms | **9.5 ms** | 118 ms | 134 ms | 129 ms |
+| `mandelbrot` | **64.6 ms** | 10.7 s | 1.33 s | 1.57 s | 219 ms |
+| `dbfi` | **14.0 ms** | 14.5 ms | 150 ms | 175 ms | 107 ms |
+| `factor` | 17.1 ms | **15.5 ms** | 405 ms | 352 ms | 129 ms |
+| `hanoi` | 92.7 ms | **91.0 ms** | 4.39 s | 8.70 s | 277 ms |
+| `long` | **67.4 ms** | 5.80 s | 103 ms | 111 ms | 169 ms |
+| `loop` | 11.1 ms | **9.5 ms** | 102 ms | 122 ms | 123 ms |
+| `awib-0.4` | **77.5 ms** | 80.7 ms | 33.5 s | 25.8 s | — |
 
 `Tritium` is an interpreter, so it has no compile row. `ours -O2` pays for the
-whole-program fold budget on programs it cannot fold (`mandelbrot`, `long`,
-`loop`); `-O1` is the fast default. Run
+whole-program fold budget (`mandelbrot` ~10.7 s, `long` ~5.8 s) to produce its
+smallest constant binaries; `-O1` is the fast default. Run
 `python3 bench/refs/standouts.py --mode bench --table all --rebuild` once to
 measure every entry again; afterwards the numbers are cached with the artifacts.
 
@@ -224,20 +224,25 @@ cold page cache.
 What the numbers say:
 
 - `-O2` whole-program folding wins decisively on input-independent programs.
-- awib (constant-time copy/multiply loops) and Tritium (JIT + loop
-  classification) beat this compiler on `mandelbrot` and `factor` at `-O1`.
-  Those are loop-analysis gaps, not codegen gaps.
+- awib's loop analysis beats this compiler on `mandelbrot` and `factor` at
+  `-O1`; Tritium is now marginally behind on `factor` as well. Those are
+  loop-analysis gaps, not codegen gaps.
 - esotope produces the smallest `mandelbrot` binary, but it crashes there; its
   C backend is not a usable baseline for that program.
-- This compiler is consistently 10–20× smaller than the compiled alternatives
-  because it is freestanding; most of their binaries start at ~16 KB before
-  printing anything.
+- This compiler is usually 1.5–10× smaller than the compiled alternatives
+  (and far smaller on hello-class programs) because it is freestanding; most of
+  their binaries start at ~16 KB before printing anything. `awib-0.4` is the one
+  remaining case where a reference is smaller.
 - Tritium output is byte-identical on every terminating program in the torture
   corpus except `cells100k.b`, which needs more than this compiler's documented
   65,536 cells. Two intentionally malformed programs are rejected instead of
   run, which is the correct behaviour for this compiler.
 
 ## Example run (`compare.py` only)
+
+The table below is a historical sample from before the current optimization
+campaign; use `compare.py` for fresh numbers. The three tables above are the
+current `standouts.py` benchmark.
 
 One local run (`--repeat 3`, Ryzen 5 PRO 4650U, Linux, Clang 22 / LLVM 22).
 Numbers move with the host; use the script for a fresh comparison.
