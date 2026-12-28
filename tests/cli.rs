@@ -358,7 +358,7 @@ fn muladd_alias_is_gated_by_target_count() {
     let asm = std::fs::read_to_string(dir.join("small.s")).expect("small assembly");
     assert!(asm.contains("movl\t%ebx, %edx"), "{asm}");
     assert!(asm.contains("addw\t$1, %dx"), "{asm}");
-    assert!(!asm.contains(".Ltape_name"), "{asm}");
+    assert!(!asm.contains(".Ltape_diag:"), "{asm}");
 
     // Enough targets repay the alias prelude. Build a loop whose body writes
     // to many consecutive cells and returns to the control cell.
@@ -373,9 +373,9 @@ fn muladd_alias_is_gated_by_target_count() {
 
     compile_with(&dir, "large", &large, &["-O1", "-S"]);
     let asm = std::fs::read_to_string(dir.join("large.s")).expect("large assembly");
-    assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"), "{asm}");
+    assert!(asm.contains("addb\t%cl, 1(%rbx,%rbp)"), "{asm}");
     assert!(!asm.contains("movl\t%ebx, %edx"), "{asm}");
-    assert!(asm.contains(".Ltape_name"), "{asm}");
+    assert!(asm.contains(".Ltape_diag:"), "{asm}");
 
     // A narrow tape cannot use the four-way alias; it keeps the mask and the
     // per-target pointer copy even when the target count is high.
@@ -384,10 +384,10 @@ fn muladd_alias_is_gated_by_target_count() {
     assert!(narrow.contains("leal\t1(%rbx), %edx"), "{narrow}");
     assert!(narrow.contains("andl\t$15, %edx"), "{narrow}");
     assert!(
-        narrow.contains("addb\t%cl, (%rdx,%r9)") || narrow.contains("addb\t%al, (%rdx,%r9)"),
+        narrow.contains("addb\t%cl, (%rdx,%rbp)") || narrow.contains("addb\t%al, (%rdx,%rbp)"),
         "{narrow}"
     );
-    assert!(!narrow.contains(".Ltape_name"), "{narrow}");
+    assert!(!narrow.contains(".Ltape_diag:"), "{narrow}");
 }
 
 #[test]
