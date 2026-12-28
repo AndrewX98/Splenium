@@ -8,18 +8,19 @@
 //! | register | holds                                              |
 //! |----------|----------------------------------------------------|
 //! | `rbx`    | offset of the current cell inside the tape         |
-//! | `r9`     | tape address, unless tracing is on                 |
+//! | `rbp`    | tape address, unless tracing is on                 |
 //! | `r13`    | next free byte of the output buffer (output only)  |
 //! | `r10`    | one past the end of the output buffer (output only)|
 //! | `r14`    | next unread byte of the input buffer (input only)  |
 //! | `r15`    | one past the end of buffered input (input only)    |
 //!
 //! `rax`, `rcx`, `rdx`, `rdi`, `rsi`, `r8`-`r12` are scratch. `r12` carries the
-//! source offset into the `-g` tracer, which also clobbers `r9`; traced builds
-//! therefore address cells as `tape(%rbx)` and leave `r9` free for the tracer.
+//! source offset into the `-g` tracer, which also clobbers caller-saved
+//! registers; traced builds therefore address cells as `tape(%rbx)` and leave
+//! `rbp` free for the tracer.
 //!
 //! On a full 65,536-cell tape without tracing, and only when the program has
-//! enough `MulAdd` targets to repay the setup, `r9` points at the *second* of
+//! enough `MulAdd` targets to repay the setup, `rbp` points at the *second* of
 //! four aliased copies of the tape (see [`ALIAS_PRELUDE`]). That makes every
 //! wrapped `u16` offset a plain store/load displacement, so `MulAdd` needs no
 //! per-target pointer arithmetic. Narrow tapes, traced builds and programs
@@ -27,6 +28,8 @@
 //! absolute addressing. If the alias can not be set up at run time, the
 //! generated program prints a diagnostic and exits, because its displaced
 //! stores are only safe on the aliased tape.
+
+use std::collections::HashMap;
 
 use crate::backend::{Backend, Emitted, Module, Tool, Toolchain};
 use crate::config::Config;
@@ -95,22 +98,24 @@ fn io_usage(ops: &[Op]) -> (bool, bool) {
 /// Runtime setup for the aliased full-size tape, emitted before any tape use.
 ///
 /// Four `MAP_SHARED` mappings of one 65,536-byte memfd are placed back to back
-/// and `r9` points at the second one. A signed 16-bit displacement in
+/// and `rbp` points at the second one. A signed 16-bit displacement in
 /// `-32768..32767` added to a pointer in `0..65535` therefore always lands
 /// inside the four copies, at the byte the wrapped logical cell would have.
 /// `r8` holds the fd and `r12` the reserved base; tracing is off on this path,
-/// so both are free.
+/// so both are free. The fd is deliberately left open for the lifetime of the
+/// process: the program never opens another descriptor, and the exit syscall
+/// closes it.
 ///
 /// This prelude is only emitted when [`mul_add_targets`] says the displaced
 /// stores will repay it. Any failure (memfd_create, ftruncate, mmap,
-/// MAP_FIXED) closes the fd and falls into the diagnostic below: the displaced
-/// store is only valid on the aliased tape, so a `MulAdd` program must not
-/// continue on the single `.bss` tape. Programs below the threshold keep the
-/// old path and never run this setup at all.
+/// MAP_FIXED) falls into the diagnostic below and exits: the displaced store
+/// is only valid on the aliased tape, so a `MulAdd` program must not continue
+/// on the single `.bss` tape. Programs below the threshold keep the old path
+/// and never run this setup at all.
 const ALIAS_PRELUDE: &str = "\
 	# Four aliased copies of the tape, so a wrapped offset is a displacement.
 	movl	$319, %eax		# memfd_create
-	leaq	.Ltape_name(%rip), %rdi
+	leaq	.Ltape_diag(%rip), %rdi
 	xorl	%esi, %esi
 	syscall
 	testq	%rax, %rax
@@ -121,7 +126,7 @@ const ALIAS_PRELUDE: &str = "\
 	movl	$65536, %esi
 	syscall
 	testq	%rax, %rax
-	js	.Ltape_setup_close
+	js	.Ltape_setup_fallback
 	movl	$9, %eax		# reserve 4 * 65536 bytes
 	xorl	%edi, %edi
 	movl	$262144, %esi
@@ -131,7 +136,7 @@ const ALIAS_PRELUDE: &str = "\
 	# MAP_ANONYMOUS ignores the fd on Linux, so the memfd stays in r8.
 	syscall
 	testq	%rax, %rax
-	js	.Ltape_setup_close
+	js	.Ltape_setup_fallback
 	movq	%rax, %r12		# reserved base
 	movq	%r12, %rdi		# next copy address
 .Ltape_setup_map:
@@ -139,25 +144,16 @@ const ALIAS_PRELUDE: &str = "\
 	movl	$65536, %esi
 	movl	$3, %edx		# PROT_READ|PROT_WRITE
 	movl	$0x11, %r10d		# MAP_SHARED|MAP_FIXED
-	xorl	%r9d, %r9d
 	syscall
 	testq	%rax, %rax
-	js	.Ltape_setup_close
+	js	.Ltape_setup_fallback
 	addq	$65536, %rdi
 	incl	%ebx
 	cmpl	$4, %ebx
 	jne	.Ltape_setup_map
-	movq	%r12, %r9
-	addq	$65536, %r9		# cell 0 of the middle copy
+	leaq	65536(%r12), %rbp		# cell 0 of the middle copy
 	xorl	%ebx, %ebx
-	movl	$3, %eax		# close; the mappings survive
-	movq	%r8, %rdi
-	syscall
 	jmp	.Ltape_setup_done
-.Ltape_setup_close:
-	movl	$3, %eax
-	movq	%r8, %rdi
-	syscall
 .Ltape_setup_fallback:
 ";
 
@@ -183,7 +179,7 @@ fn alias_fallback_exit(diag_len: usize) -> String {
 }
 
 /// The diagnostic written when the alias can not be set up.
-const ALIAS_DIAG: &str = "brainfuck: no aliased tape for MulAdd\n";
+const ALIAS_DIAG: &str = "no alias\n";
 
 /// Minimum number of `MulAdd` target stores before the four-way tape alias
 /// pays for its prelude.
@@ -197,14 +193,12 @@ const ALIAS_DIAG: &str = "brainfuck: no aliased tape for MulAdd\n";
 /// where the prelude starts to repay itself.
 const MUL_ADD_ALIAS_THRESHOLD: usize = 40;
 
-/// Maximum number of `Scan` sites that still get the inlined SSE/block fast
-/// paths.
+/// Maximum number of `Scan` sites that still get the fast scan paths.
 ///
-/// One inlined scan is several times the code of the rotated scalar loop, which
-/// is a good trade for the scans a program actually runs hot but a losing one
-/// when the same expansion is repeated at a hundred sites. `dbfi` has 11 scan
-/// sites and keeps the fast paths; `awib-0.4` has 124 and is better off with
-/// the scalar scan at every site.
+/// The SSE scans are shared routines, so they cost their code once; the block
+/// expansions for wider strides are still emitted per site. Above the limit
+/// every scan falls back to the compact scalar loop, which keeps large programs
+/// small.
 const SCAN_INLINE_SITE_LIMIT: usize = 64;
 
 /// IR op count above which scans are not inlined regardless of site count.
@@ -309,9 +303,11 @@ _start:
         text.push_str(ALIAS_PRELUDE);
         text.push_str(&alias_fallback_exit(ALIAS_DIAG.len()));
     } else if tape_base {
-        // `r9` is scratch and survives syscalls, so untraced builds can keep
-        // the link-time tape address there and use a 3-byte cell access.
-        text.push_str("\tleaq\ttape(%rip), %r9\t\t# tape base\n");
+        // `rbp` survives syscalls and needs no REX prefix as a SIB index, so
+        // untraced builds keep the tape address there and address cells as a
+        // short `(disp, rbx, rbp)` operand. REX-free indexed addressing saves a
+        // byte on every cell access.
+        text.push_str("\tleaq\ttape(%rip), %rbp\t\t# tape base\n");
     }
     if uses_out {
         text.push_str("\tleaq\tout_buf(%rip), %r13\t\t# next free output byte\n");
@@ -346,7 +342,7 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
     let tape_base = cfg.trace.is_none();
     // A full tape can be mapped four times so wrapped offsets become plain
     // displacements, but the setup has to be repaid by enough `MulAdd` stores.
-    // The tracer clobbers `r9` and needs the absolute symbol, so only untraced
+    // The tracer needs the absolute symbol, so only untraced
     // full-tape builds are candidates.
     let mul_add_targets = mul_add_targets(module.ops);
     let tape_alias = tape_base
@@ -354,7 +350,7 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         && mul_add_targets >= MUL_ADD_ALIAS_THRESHOLD;
     // Folding pointer moves into cell displacements is only safe when every
     // wrapped offset is a legal displacement into the four-copy alias, which
-    // rules out tracing (it clobbers `r9`) and every tape that is not the full
+    // rules out tracing and every tape that is not the full
     // 65,536 cells. It rides on the same `MulAdd` gate as the alias, and only
     // pays off for programs small enough to keep the folded instruction stream
     // in the front end (see [`FOLD_MAX_OPS`]).
@@ -363,9 +359,8 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         && cfg.semantics.tape_mask() == 0xFFFF
         && crate::ir::count(module.ops) <= FOLD_MAX_OPS;
 
-    // The SSE/block scan expansions are fast but large, and the cost is paid
-    // once per `Scan` site. Past either gate the scalar scan keeps the binary
-    // small without changing semantics.
+    // Fast scans are worth it for programs below the size gates; past either
+    // gate the scalar scan keeps the binary small without changing semantics.
     let scan_inline = scan_sites(module.ops) <= SCAN_INLINE_SITE_LIMIT
         && crate::ir::count(module.ops) <= LARGE_PROGRAM_OPS;
 
@@ -374,7 +369,7 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
     // up to 16 bytes each, so bulk-output programs also align the tight loop
     // headers that dominate their run time.
     let out_site_count = out_sites(module.ops);
-    let out_helper = !fold && cfg.trace.is_none() && out_site_count >= 4;
+    let out_helper = cfg.trace.is_none() && out_site_count >= 4;
     let bulk_out = out_helper && out_site_count >= 64;
     // Two layout policies, each paid only where it pays:
     //  * Bulk output replaces 21-byte inline sequences with 5-byte calls,
@@ -392,9 +387,10 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
     // `%r12` stays zero for `movb %r12b, cell` stores. It must be set after
     // the alias prelude, which borrows it as the reserved mapping base.
     let zero_reg = bulk_out && cfg.trace.is_none() && zero_stores(module.ops) > 4;
-    // A shared input routine trades a 38-byte inline block for a 5-byte call.
+    // A shared input routine trades a ~38-byte inline block for a 5-byte call.
     // Input-heavy programs pay a call per byte, so keep it for many sites.
-    let in_helper = bulk_out && !fold && in_sites(module.ops) >= 4;
+    let in_site_count = in_sites(module.ops);
+    let in_helper = cfg.trace.is_none() && (in_site_count >= 4 || (fold && in_site_count >= 3));
 
     let mut emitter = Generator {
         asm: {
@@ -413,24 +409,30 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
         fold,
         deferred: 0,
         consts: Vec::new(),
+        const_index: HashMap::new(),
+        table_index: HashMap::new(),
         out_helper,
         align,
         align_compact,
-        compact_moves: bulk_out,
+        compact_moves: true,
         zero_reg,
-        signed_imul: bulk_out,
+        signed_imul: true,
         in_helper,
+        out_cur_used: false,
+        in_cur_used: false,
+        scan_fwd_used: false,
+        scan_bwd_used: false,
     };
     emitter.emit_ops(module.ops, cfg, 0);
     emitter
         .asm
         .push_str(&epilogue(cfg.semantics.io_buffer_bytes, uses_out, uses_in));
-    if emitter.out_helper {
+    if emitter.out_cur_used {
         emitter.asm.push_str(
-            "\n# Load the current cell, buffer it, and flush when the buffer is full.\nout_cur:\n\tmovb\t(%rbx,%r9), %al\n\tmovb\t%al, (%r13)\n\tincq\t%r13\n\tcmpq\t%r10, %r13\n\tjne\t.Lout_cur_done\n\tcall\tflush_out\n.Lout_cur_done:\n\tret\n",
+            "\n# Load the current cell, buffer it, and flush when the buffer is full.\nout_cur:\n\tmovb\t(%rbx,%rbp), %al\n\tmovb\t%al, (%r13)\n\tincq\t%r13\n\tcmpq\t%r10, %r13\n\tjne\t.Lout_cur_done\n\tcall\tflush_out\n.Lout_cur_done:\n\tret\n",
         );
     }
-    if emitter.in_helper {
+    if emitter.in_cur_used {
         let mut helper = String::from(
             "\n# Read one byte into the current cell.\nin_cur:\n\tcmpq\t%r15, %r14\n\tjne\t.Lin_have\n",
         );
@@ -438,18 +440,24 @@ pub fn generate(module: &Module<'_>, cfg: &Config) -> String {
             helper.push_str("\tcall\tflush_out\n");
         }
         helper.push_str(
-            "\tcall\trefill_in\n.Lin_have:\n\tcmpq\t%r15, %r14\n\tje\t.Lin_eof\n\tmovzbl\t(%r14), %eax\n\tincq\t%r14\n\tmovb\t%al, (%rbx,%r9)\n\tret\n.Lin_eof:\n",
+            "\tcall\trefill_in\n.Lin_have:\n\tcmpq\t%r15, %r14\n\tje\t.Lin_eof\n\tmovzbl\t(%r14), %eax\n\tincq\t%r14\n\tmovb\t%al, (%rbx,%rbp)\n\tret\n.Lin_eof:\n",
         );
         if cfg.semantics.eof_value == 0 && emitter.zero_reg {
-            helper.push_str("\tmovb\t%r12b, (%rbx,%r9)\n");
+            helper.push_str("\tmovb\t%r12b, (%rbx,%rbp)\n");
         } else {
             helper.push_str(&format!(
-                "\tmovb\t${}, (%rbx,%r9)\n",
+                "\tmovb\t${}, (%rbx,%rbp)\n",
                 cfg.semantics.eof_value
             ));
         }
         helper.push_str("\tret\n");
         emitter.asm.push_str(&helper);
+    }
+    if emitter.scan_fwd_used {
+        emitter.asm.push_str(scan_forward_helper());
+    }
+    if emitter.scan_bwd_used {
+        emitter.asm.push_str(scan_backward_helper());
     }
     if cfg.trace.is_some() {
         emitter.asm.push_str(&trace::routines(cfg));
@@ -476,7 +484,7 @@ fn epilogue(io_buffer: usize, uses_out: bool, uses_in: bool) -> String {
         text.push_str(
             "
 # Write out_buf[0..r13] to stdout, then reset the buffer.
-# Preserves rbx and r9, so a folded pointer displacement survives the call.
+# Preserves rbx and rbp, so a folded pointer displacement survives the call.
 flush_out:
 	leaq	out_buf(%rip), %rsi
 	movq	%r13, %rdx
@@ -488,7 +496,7 @@ flush_out:
 	syscall
 	cmpl	$-4, %eax		# interrupted: retry the same range
 	je	.Lflush_write
-	testq	%rax, %rax
+	testl	%eax, %eax
 	jle	.Lflush_done		# error or EOF: drop the rest
 	addq	%rax, %rsi
 	subq	%rax, %rdx
@@ -504,7 +512,7 @@ flush_out:
         text.push_str(&format!(
             "
 # Refill the input buffer from stdin. Clobbers rax, rdi, rsi, rdx.
-# Preserves rbx and r9, so a folded pointer displacement survives the call.
+# Preserves rbx and rbp, so a folded pointer displacement survives the call.
 refill_in:
 .Lrefill_read:
 	xorl	%eax, %eax		# read
@@ -514,7 +522,7 @@ refill_in:
 	syscall
 	cmpl	$-4, %eax		# interrupted: retry the read
 	je	.Lrefill_read
-	testq	%rax, %rax
+	testl	%eax, %eax
 	jle	.Lrefill_eof
 	leaq	in_buf(%rip), %r14
 	leaq	(%r14,%rax), %r15
@@ -599,14 +607,119 @@ fn append_bytes(asm: &mut String, bytes: &[u8]) {
     }
 }
 
+/// A `.rodata` constant entry.
+enum ConstBlob {
+    /// Raw bytes, used by constant output and general lookup tables.
+    Full(Vec<u8>),
+    /// A 256-bit predicate packed as 32 bytes, whose nonzero entries all equal
+    /// `value`.
+    Bitmap { bitmap: Vec<u8>, value: u8 },
+}
+
+/// Shared forward SSE2 scan for a full tape, stride 1, target 0.
+///
+/// Entered with the pointer in `%rbx` and the tape base in `%rbp`; returns
+/// with `%rbx` on the first zero byte in forward wrapped order. The scan is
+/// confined to the tape; a missing zero restarts the same lap, matching the
+/// source loop's infinite scan.
+fn scan_forward_helper() -> &'static str {
+    "\
+# Scan forward for a zero byte, wrapping around the full tape.
+# In/out: %rbx pointer, %rbp tape base. Clobbers rax, rdi, rsi, rdx, xmm0/1.
+.Lscan_fwd0:
+	pxor	%xmm1, %xmm1
+	movl	%ebx, %edi		# first cell of this lap
+	movl	$65520, %edx
+	cmpl	%edx, %ebx
+	ja	.Lscan_fwd_high_entry
+.Lscan_fwd_chunk:
+	movdqu	(%rbx,%rbp), %xmm0
+	pcmpeqb	%xmm1, %xmm0
+	pmovmskb	%xmm0, %eax
+	testl	%eax, %eax
+	jnz	.Lscan_fwd_hit
+	addl	$16, %ebx
+	cmpl	%edx, %ebx
+	jbe	.Lscan_fwd_chunk
+	cmpl	$65520, %edx
+	jne	.Lscan_fwd_tail
+.Lscan_fwd_high_entry:
+	movl	$65536, %esi
+.Lscan_fwd_tail:
+	cmpl	%esi, %ebx
+	jae	.Lscan_fwd_range_done
+	cmpb	$0, (%rbx,%rbp)
+	je	.Lscan_fwd_done
+	incl	%ebx
+	jmp	.Lscan_fwd_tail
+.Lscan_fwd_range_done:
+	cmpl	$65536, %esi
+	jne	.Lscan_fwd_wrap
+	xorl	%ebx, %ebx
+	movl	%edi, %esi		# low lap ends at the saved start
+	cmpl	$16, %edi
+	jb	.Lscan_fwd_tail
+	leal	-16(%rdi), %edx
+	jmp	.Lscan_fwd_chunk
+.Lscan_fwd_hit:
+	bsfl	%eax, %eax
+	addl	%eax, %ebx
+.Lscan_fwd_done:
+	ret
+.Lscan_fwd_wrap:
+	movl	%edi, %ebx
+	movl	$65520, %edx
+	cmpl	%edx, %ebx
+	ja	.Lscan_fwd_high_entry
+	jmp	.Lscan_fwd_chunk
+"
+}
+
+/// Shared backward SSE2 scan for a full tape, stride -1, target 0.
+///
+/// Entered with the pointer in `%rbx` and the tape base in `%rbp`; returns
+/// with `%rbx` on the first zero byte in backward wrapped order.
+fn scan_backward_helper() -> &'static str {
+    "\
+# Scan backward for a zero byte, wrapping around the full tape.
+# In/out: %rbx pointer, %rbp tape base. Clobbers rax, xmm0/1.
+.Lscan_bwd0:
+	pxor	%xmm1, %xmm1
+	cmpl	$15, %ebx
+	jb	.Lscan_bwd_scalar
+.Lscan_bwd_loop:
+	movdqu	-15(%rbx,%rbp), %xmm0
+	pcmpeqb	%xmm1, %xmm0
+	pmovmskb	%xmm0, %eax
+	testl	%eax, %eax
+	jnz	.Lscan_bwd_hit
+	addw	$-16, %bx
+	cmpl	$15, %ebx
+	jae	.Lscan_bwd_loop
+.Lscan_bwd_scalar:
+	cmpb	$0, (%rbx,%rbp)
+	je	.Lscan_bwd_done
+	addw	$-1, %bx
+	cmpl	$15, %ebx
+	jb	.Lscan_bwd_scalar
+	jmp	.Lscan_bwd_loop
+.Lscan_bwd_hit:
+	bsrl	%eax, %eax
+	subl	$15, %ebx
+	addl	%eax, %ebx
+.Lscan_bwd_done:
+	ret
+"
+}
+
 struct Generator {
     asm: String,
     next_label: usize,
     uses_out: bool,
     uses_in: bool,
-    /// Untraced builds address cells through `r9`.
+    /// Untraced builds address cells through `rbp`.
     tape_base: bool,
-    /// `r9` points into a four-way alias of the full-size tape.
+    /// `rbp` points into a four-way alias of the full-size tape.
     tape_alias: bool,
     /// Whether scans may use the inlined SSE/block fast paths.
     scan_inline: bool,
@@ -619,9 +732,14 @@ struct Generator {
     fold: bool,
     /// The folded displacement described above; always zero when `!fold`.
     deferred: i32,
-    /// Constant output blobs, in emission order, for the `.rodata` section.
-    consts: Vec<Vec<u8>>,
-    /// Whether every `Out` site calls the shared `out_cur` routine.
+    /// Constant output blobs and table summaries for the `.rodata` section.
+    consts: Vec<ConstBlob>,
+    /// Lookup of already interned full blobs, so identical blobs are emitted
+    /// only once.
+    const_index: HashMap<Vec<u8>, usize>,
+    /// Lookup of already interned table summaries (including compressed ones).
+    table_index: HashMap<Vec<u8>, usize>,
+    /// Whether `Out` sites may call a shared output routine.
     out_helper: bool,
     /// Alignment for tight loop headers, or zero to leave them alone.
     align: u32,
@@ -633,8 +751,13 @@ struct Generator {
     zero_reg: bool,
     /// Print multiply factors in signed form so gas picks the imm8 encoding.
     signed_imul: bool,
-    /// Whether `In` sites call the shared `in_cur` routine.
+    /// Whether `In` sites may call a shared input routine.
     in_helper: bool,
+    /// Which shared helpers the emitted code actually calls.
+    out_cur_used: bool,
+    in_cur_used: bool,
+    scan_fwd_used: bool,
+    scan_bwd_used: bool,
 }
 
 /// `imull` immediate for a wrapping multiply factor.
@@ -656,6 +779,103 @@ fn imul_imm(factor: u8, signed: bool) -> String {
 /// it has to become `-1` for the assembler rather than a positive `65535`
 /// (which would be a disp32). The same canonicalisation keeps a folded
 /// displacement inside the four-copy alias window.
+/// A `(base, %rbp)` memory operand, omitting a zero displacement.
+fn indexed(base: &str, disp: i32) -> String {
+    if disp == 0 {
+        format!("({base},%rbp)")
+    } else {
+        format!("{disp}({base},%rbp)")
+    }
+}
+
+/// A full-tape loop body that definitely leaves its tested cell zero runs at
+/// most once, given a nonzero entry.
+///
+/// Recognises straight-line bodies (including `MulAdd`, `TableAdd` and
+/// `GuardedClear`) that track a definitely-zero cell set and finish with the
+/// control cell at the final pointer position inside it. The returned value is
+/// the final pointer displacement from the loop entry, when the body also
+/// clears that cell on every path.
+fn pointer_preserving(ops: &[Op], tape: i64) -> bool {
+    let mut net = 0i64;
+    for op in ops {
+        match &op.kind {
+            Kind::Move(delta) => net += i64::from(*delta),
+            Kind::Loop(inner) => {
+                if !pointer_preserving(inner, tape) {
+                    return false;
+                }
+            }
+            Kind::Scan { .. } => return false,
+            _ => {}
+        }
+    }
+    net.rem_euclid(tape) == 0
+}
+
+fn loop_runs_once(body: &[Op], tape: i64) -> Option<i64> {
+    let mut cur = 0i64;
+    let mut zeros: Vec<i64> = Vec::new();
+    let clear = |zeros: &mut Vec<i64>, offset: i64| {
+        if !zeros.contains(&offset) {
+            zeros.push(offset);
+        }
+    };
+    let forget = |zeros: &mut Vec<i64>, offset: i64| {
+        zeros.retain(|&cell| cell != offset);
+    };
+    for op in body {
+        match &op.kind {
+            Kind::Move(delta) => cur = (cur + i64::from(*delta)).rem_euclid(tape),
+            Kind::Add(delta) => {
+                if *delta != 0 {
+                    forget(&mut zeros, cur);
+                }
+            }
+            Kind::Set(0) | Kind::Clear => clear(&mut zeros, cur),
+            Kind::Set(_) => forget(&mut zeros, cur),
+            Kind::MulAdd(moves) => {
+                for (offset, factor) in moves {
+                    if *factor != 0 {
+                        let target = (cur + i64::from(*offset)).rem_euclid(tape);
+                        forget(&mut zeros, target);
+                    }
+                }
+                clear(&mut zeros, cur);
+            }
+            Kind::TableAdd(tables) => {
+                for (offset, _) in tables {
+                    let target = (cur + i64::from(*offset)).rem_euclid(tape);
+                    forget(&mut zeros, target);
+                }
+                clear(&mut zeros, cur);
+            }
+            Kind::GuardedClear(offsets) => {
+                for offset in offsets {
+                    let target = (cur + i64::from(*offset)).rem_euclid(tape);
+                    forget(&mut zeros, target);
+                }
+                clear(&mut zeros, cur);
+            }
+            Kind::Out | Kind::OutConst(_) => {}
+            Kind::Loop(inner) => {
+                // A pointer-preserving loop leaves the pointer where it was and
+                // exits only when that cell is zero; other cells it touched are
+                // unknown.
+                if !pointer_preserving(inner, tape) {
+                    return None;
+                }
+                zeros.clear();
+                clear(&mut zeros, cur);
+            }
+            Kind::In => forget(&mut zeros, cur),
+            // A scan moves the pointer to an unknown place.
+            Kind::Scan { .. } => return None,
+        }
+    }
+    zeros.contains(&cur).then_some(cur)
+}
+
 fn canonical_disp(d: i32) -> i32 {
     let wrapped = d.rem_euclid(65_536);
     if wrapped >= 32_768 {
@@ -760,6 +980,146 @@ impl Generator {
         }
     }
 
+    /// Intern an exact `.rodata` blob, returning its label index.
+    ///
+    /// Whole-nest summaries and constant output often repeat identical blobs;
+    /// one copy in `.rodata` serves every site.
+    fn intern_const(&mut self, bytes: &[u8]) -> usize {
+        if let Some(&index) = self.const_index.get(bytes) {
+            return index;
+        }
+        let index = self.consts.len();
+        let owned = bytes.to_vec();
+        self.const_index.insert(owned.clone(), index);
+        self.consts.push(ConstBlob::Full(owned));
+        index
+    }
+
+    /// Intern a `TableAdd` table summary.
+    ///
+    /// A table whose entries are only `0` and one nonzero value `v` is a
+    /// 256-bit predicate, so it is stored as a 32-byte bitmap and read with
+    /// `bt`. Returns the label index and, for a bitmap, the value `v`.
+    fn intern_table(&mut self, bytes: &[u8]) -> (usize, Option<u8>) {
+        if let Some(&index) = self.table_index.get(bytes) {
+            let value = match &self.consts[index] {
+                ConstBlob::Full(_) => None,
+                ConstBlob::Bitmap { value, .. } => Some(*value),
+            };
+            return (index, value);
+        }
+        let mut nonzero = None;
+        let mut binary = bytes.len() == 256;
+        if binary {
+            for &byte in bytes {
+                match nonzero {
+                    None if byte != 0 => nonzero = Some(byte),
+                    Some(value) if byte != 0 && byte != value => {
+                        binary = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if binary && let Some(value) = nonzero {
+            let mut bitmap = vec![0u8; 32];
+            for (index, &byte) in bytes.iter().enumerate() {
+                if byte != 0 {
+                    bitmap[index / 8] |= 1 << (index % 8);
+                }
+            }
+            let index = self.consts.len();
+            self.consts.push(ConstBlob::Bitmap { bitmap, value });
+            self.table_index.insert(bytes.to_vec(), index);
+            return (index, Some(value));
+        }
+        let index = self.intern_const(bytes);
+        self.table_index.insert(bytes.to_vec(), index);
+        (index, None)
+    }
+
+    /// Emit consecutive zero stores, coalescing adjacent cells and skipping
+    /// the moves between them.
+    ///
+    /// Only used on the aliased full tape while pointer moves are folded, so
+    /// the logical cells addressed by `deferred` are plain offsets from the
+    /// unchanged `%rbx`; sorting and combining the stores across intervening
+    /// `Move`s is safe because a move observes no memory. Returns how many
+    /// operations were consumed.
+    fn emit_zero_run(&mut self, ops: &[Op], start: usize, depth: usize) -> usize {
+        let mut deferred = self.deferred;
+        let mut offsets = vec![canonical_disp(deferred)];
+        let mut end = start + 1;
+        while end < ops.len() {
+            match &ops[end].kind {
+                Kind::Clear | Kind::Set(0) => {
+                    offsets.push(canonical_disp(deferred));
+                    end += 1;
+                }
+                Kind::Move(delta) => {
+                    let delta = i32::from(*delta as i16);
+                    if !(-128..=127).contains(&delta) || !(-128..=127).contains(&(deferred + delta))
+                    {
+                        break;
+                    }
+                    deferred = canonical_disp(deferred + delta);
+                    end += 1;
+                }
+                _ => break,
+            }
+        }
+        self.deferred = deferred;
+        offsets.sort_unstable();
+        offsets.dedup();
+        let mut index = 0;
+        while index < offsets.len() {
+            let mut run = 1;
+            while index + run < offsets.len() && offsets[index + run] == offsets[index] + run as i32
+            {
+                run += 1;
+            }
+            let mut left = run;
+            let mut advanced = 0i32;
+            while left >= 8 {
+                self.line(
+                    depth,
+                    &format!("movq\t$0, {}", indexed("%rbx", offsets[index] + advanced)),
+                );
+                advanced += 8;
+                left -= 8;
+            }
+            if left >= 4 {
+                self.line(
+                    depth,
+                    &format!("movl\t$0, {}", indexed("%rbx", offsets[index] + advanced)),
+                );
+                advanced += 4;
+                left -= 4;
+            }
+            if left >= 2 {
+                self.line(
+                    depth,
+                    &format!("movw\t$0, {}", indexed("%rbx", offsets[index] + advanced)),
+                );
+                advanced += 2;
+                left -= 2;
+            }
+            if left == 1 {
+                self.line(
+                    depth,
+                    &format!(
+                        "movb\t{}, {}",
+                        self.zero(),
+                        indexed("%rbx", offsets[index] + advanced)
+                    ),
+                );
+            }
+            index += run;
+        }
+        end - start
+    }
+
     fn line(&mut self, depth: usize, text: &str) {
         for _ in 0..depth {
             self.asm.push('\t');
@@ -775,9 +1135,9 @@ impl Generator {
 
     /// Address the cell `ptr` points at.
     ///
-    /// Untraced builds put the tape base in `%r9`, so the access is a SIB
-    /// operand instead of a 32-bit displacement. The tracer clobbers `%r9`,
-    /// so traced builds keep the absolute `tape(...)` form.
+    /// Untraced builds put the tape base in `%rbp`, so the access is a SIB
+    /// operand instead of a 32-bit displacement. The tracer needs the absolute
+    /// `tape(...)` form, so traced builds keep that.
     ///
     /// While [`Self::fold`] is set, `%rbx` addresses `rbx + deferred` instead
     /// of `rbx`: an intra-region `Move` only changes the displacement, and the
@@ -787,9 +1147,9 @@ impl Generator {
     fn cell(&self, ptr: &str) -> String {
         if self.tape_base {
             if self.fold && ptr == "%rbx" && self.deferred != 0 {
-                format!("{}({ptr},%r9)", self.deferred)
+                format!("{}({ptr},%rbp)", self.deferred)
             } else {
-                format!("({ptr},%r9)")
+                format!("({ptr},%rbp)")
             }
         } else {
             format!("tape({ptr})")
@@ -804,7 +1164,7 @@ impl Generator {
     /// has a pending fold.
     fn alias_cell(&self, offset: i32) -> String {
         let disp = canonical_disp(offset + self.deferred);
-        format!("{disp}(%rbx,%r9)")
+        indexed("%rbx", disp)
     }
 
     /// Emit the deferred pointer movement, leaving `%rbx` canonical again.
@@ -815,7 +1175,11 @@ impl Generator {
     /// no instruction, so a flush at a clean boundary is free.
     fn flush(&mut self, depth: usize) {
         if self.fold && self.deferred != 0 {
-            self.line(depth, &format!("addw\t${}, %bx", self.deferred));
+            match self.deferred {
+                1 => self.line(depth, "incw\t%bx"),
+                -1 => self.line(depth, "decw\t%bx"),
+                delta => self.line(depth, &format!("addw\t${delta}, %bx")),
+            }
         }
         self.deferred = 0;
     }
@@ -829,12 +1193,15 @@ impl Generator {
         let mask = cfg.semantics.tape_mask();
         if self.tape_alias {
             let disp = canonical_disp(offset + self.deferred);
-            self.line(depth, &format!("movb\t{}, {disp}(%rbx,%r9)", self.zero()));
+            self.line(
+                depth,
+                &format!("movb\t{}, {}", self.zero(), indexed("%rbx", disp)),
+            );
         } else if mask == 0xFFFF {
             self.line(depth, "movl\t%ebx, %edx");
             self.line(depth, &format!("addw\t${}, %dx", offset as i16));
             let target = if self.tape_base {
-                "(%rdx,%r9)"
+                "(%rdx,%rbp)"
             } else {
                 "tape(%rdx)"
             };
@@ -843,7 +1210,7 @@ impl Generator {
             self.line(depth, &format!("leal\t{offset}(%rbx), %edx"));
             self.line(depth, &format!("andl\t${mask}, %edx"));
             let target = if self.tape_base {
-                "(%rdx,%r9)"
+                "(%rdx,%rbp)"
             } else {
                 "tape(%rdx)"
             };
@@ -920,24 +1287,57 @@ impl Generator {
                 self.emit_distribute(stride, sources, cfg, depth);
                 return;
             }
-            self.line(depth, &format!("jmp\t{test}"));
-            // Wide scans (`[>>>>>>]`) stay ordinary loops and are usually the
-            // hottest loops in an interpreter; align just these tight bodies,
-            // not every loop, so the padding is paid where it matters.
-            if body.len() == 1 && matches!(body[0].kind, Kind::Move(_)) {
-                self.align_here(depth);
-            }
-            if self.align_compact > 0 && body.len() <= 3 {
-                let text = format!(".p2align {}", self.align_compact);
+            // A body that definitely leaves the tested cell zero cannot loop:
+            // guard it once and drop the back-edge test.
+            if loop_runs_once(body, i64::from(cfg.semantics.tape_cells)).is_some() {
+                let end = self.label();
+                let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
                 self.line(depth, &text);
+                self.line(depth, &format!("je\t{end}"));
+                self.emit_ops(body, cfg, depth);
+                self.flush(depth);
+                self.line(depth, &format!("{end}:"));
+                return;
             }
-            self.line(depth, &format!("{top}:"));
-            self.emit_ops(body, cfg, depth);
-            self.flush(depth);
-            self.line(depth, &format!("{test}:"));
-            let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
-            self.line(depth, &text);
-            self.line(depth, &format!("jne\t{top}"));
+            let aligned =
+                self.align > 0 && body.len() == 1 && matches!(body[0].kind, Kind::Move(_))
+                    || self.align_compact > 0 && body.len() <= 3;
+            if !aligned {
+                // Peel the guard into the fall-through path instead of
+                // jumping to it. Loop invocations with a small trip count save
+                // the entry jump; the bottom test remains the back edge.
+                let end = self.label();
+                let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
+                self.line(depth, &text);
+                self.line(depth, &format!("je\t{end}"));
+                self.line(depth, &format!("{top}:"));
+                self.emit_ops(body, cfg, depth);
+                self.flush(depth);
+                let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
+                self.line(depth, &text);
+                self.line(depth, &format!("jne\t{top}"));
+                self.line(depth, &format!("{end}:"));
+            } else {
+                self.line(depth, &format!("jmp\t{test}"));
+                // Wide scans (`[>>>>>>]`) stay ordinary loops and are usually
+                // the hottest loops in an interpreter; align just these tight
+                // bodies, not every loop, so the padding is paid where it
+                // matters.
+                if body.len() == 1 && matches!(body[0].kind, Kind::Move(_)) {
+                    self.align_here(depth);
+                }
+                if self.align_compact > 0 && body.len() <= 3 {
+                    let text = format!(".p2align {}", self.align_compact);
+                    self.line(depth, &text);
+                }
+                self.line(depth, &format!("{top}:"));
+                self.emit_ops(body, cfg, depth);
+                self.flush(depth);
+                self.line(depth, &format!("{test}:"));
+                let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
+                self.line(depth, &text);
+                self.line(depth, &format!("jne\t{top}"));
+            }
         } else {
             let end = self.label();
             self.line(depth, &format!("{top}:"));
@@ -965,9 +1365,16 @@ impl Generator {
         let test = self.label();
         let done = self.label();
         let stride32 = i32::from(stride);
+        let aligned = self.align > 0;
 
-        self.line(depth, &format!("jmp\t{test}"));
-        self.align_here(depth);
+        if aligned {
+            self.line(depth, &format!("jmp\t{test}"));
+            self.align_here(depth);
+        } else {
+            self.line(depth, &format!("movzbl\t{}, %edx", self.alias_cell(0)));
+            self.line(depth, "testb\t%dl, %dl");
+            self.line(depth, &format!("je\t{done}"));
+        }
         self.line(depth, &format!("{top}:"));
         self.line(depth, "subb\t$1, %dl");
 
@@ -986,19 +1393,32 @@ impl Generator {
 
         // The value written to the first target is the next control.
         self.line(depth, "movb\t%al, %dl");
-        for source in 0..sources {
-            self.emit_clear_at(source as i32, cfg, depth);
+        // Clear the contiguous source cells; pack up to four into wider
+        // stores where the alignment-free x86 allows it.
+        match sources {
+            4 => self.line(depth, &format!("movl\t$0, {}", indexed("%rbx", 0))),
+            3 => {
+                self.line(depth, &format!("movw\t$0, {}", indexed("%rbx", 0)));
+                self.line(depth, &format!("movb\t$0, {}", indexed("%rbx", 2)));
+            }
+            2 => self.line(depth, &format!("movw\t$0, {}", indexed("%rbx", 0))),
+            _ => {
+                for source in 0..sources {
+                    self.emit_clear_at(source as i32, cfg, depth);
+                }
+            }
         }
         self.line(depth, &format!("addw\t${stride}, %bx"));
         self.line(depth, "testb\t%dl, %dl");
         self.line(depth, &format!("jne\t{top}"));
-        self.line(depth, &format!("jmp\t{done}"));
-
-        self.line(depth, &format!("{test}:"));
-        self.line(depth, &format!("movzbl\t{}, %edx", self.alias_cell(0)));
-        self.line(depth, "testb\t%dl, %dl");
-        self.line(depth, &format!("je\t{done}"));
-        self.line(depth, &format!("jmp\t{top}"));
+        if aligned {
+            self.line(depth, &format!("jmp\t{done}"));
+            self.line(depth, &format!("{test}:"));
+            self.line(depth, &format!("movzbl\t{}, %edx", self.alias_cell(0)));
+            self.line(depth, "testb\t%dl, %dl");
+            self.line(depth, &format!("je\t{done}"));
+            self.line(depth, &format!("jmp\t{top}"));
+        }
         self.line(depth, &format!("{done}:"));
     }
 
@@ -1017,13 +1437,15 @@ impl Generator {
             if target == 0 && stride32 == 1 {
                 // Stride 1 searching for zero is the dbfi/memchr shape: scan
                 // 16 cells at a time with SSE2 and only look at the byte mask
-                // when a chunk contains a zero. The scan is confined to the
-                // tape, so a missing zero wraps exactly like the source loop.
-                self.emit_scan_sse_forward(depth);
+                // when a chunk contains a zero. One shared routine keeps the
+                // expansion out of every call site.
+                self.scan_fwd_used = true;
+                self.line(depth, "call\t.Lscan_fwd0");
                 return;
             }
             if target == 0 && stride32 == -1 {
-                self.emit_scan_sse_backward(depth);
+                self.scan_bwd_used = true;
+                self.line(depth, "call\t.Lscan_bwd0");
                 return;
             }
 
@@ -1089,7 +1511,10 @@ impl Generator {
 
         for (index, label) in found.iter().enumerate() {
             let offset = index as i32 * stride;
-            self.line(depth, &format!("cmpb\t${target}, {offset}(%rbx,%r9)"));
+            self.line(
+                depth,
+                &format!("cmpb\t${target}, {}", indexed("%rbx", offset)),
+            );
             self.line(depth, &format!("je\t{label}"));
         }
 
@@ -1118,136 +1543,13 @@ impl Generator {
         self.line(depth, &format!("{done}:"));
     }
 
-    /// SSE2 scan for a full tape, stride 1, target 0.
-    ///
-    /// The scan has to be forward in the logical (wrapped) order: finish
-    /// `[start, 65536)`, then continue with `[0, start)`. If neither contains a
-    /// zero the tape has none, so restarting the same lap is an infinite scan,
-    /// which is exactly what the source loop does. 16-byte loads never cross
-    /// the end of the tape; the last `< 16` cells use scalar checks.
-    fn emit_scan_sse_forward(&mut self, depth: usize) {
-        let high = self.label();
-        let high_hit = self.label();
-        let high_tail = self.label();
-        let low_start = self.label();
-        let low = self.label();
-        let low_hit = self.label();
-        let low_tail = self.label();
-        let wrap = self.label();
-        let done = self.label();
-
-        self.line(
-            depth,
-            "pxor\t%xmm1, %xmm1\t\t# zero bytes to compare against",
-        );
-        self.line(depth, "movl\t%ebx, %edi\t\t# first cell of this lap");
-
-        self.line(depth, &format!("{high}:"));
-        self.line(depth, "movl\t$65536, %eax");
-        self.line(depth, "subl\t%ebx, %eax");
-        self.line(depth, "cmpl\t$16, %eax");
-        self.line(depth, &format!("jl\t{high_tail}"));
-        self.line(depth, "movdqu\t(%rbx,%r9), %xmm0");
-        self.line(depth, "pcmpeqb\t%xmm1, %xmm0");
-        self.line(depth, "pmovmskb\t%xmm0, %eax");
-        self.line(depth, "testl\t%eax, %eax");
-        self.line(depth, &format!("jnz\t{high_hit}"));
-        self.line(depth, "addl\t$16, %ebx");
-        self.line(depth, &format!("jmp\t{high}"));
-        self.line(depth, &format!("{high_hit}:"));
-        self.line(depth, "bsfl\t%eax, %eax");
-        self.line(depth, "addl\t%eax, %ebx");
-        self.line(depth, &format!("jmp\t{done}"));
-
-        self.line(depth, &format!("{high_tail}:"));
-        self.line(depth, "testl\t%eax, %eax");
-        self.line(depth, &format!("je\t{low_start}"));
-        self.line(depth, "cmpb\t$0, (%rbx,%r9)");
-        self.line(depth, &format!("je\t{done}"));
-        self.line(depth, "incl\t%ebx");
-        self.line(depth, &format!("jmp\t{high}"));
-
-        self.line(depth, &format!("{low_start}:"));
-        self.line(depth, "xorl\t%ebx, %ebx");
-        self.line(depth, &format!("{low}:"));
-        self.line(depth, "movl\t%edi, %eax");
-        self.line(depth, "subl\t%ebx, %eax");
-        self.line(depth, "cmpl\t$16, %eax");
-        self.line(depth, &format!("jl\t{low_tail}"));
-        self.line(depth, "movdqu\t(%rbx,%r9), %xmm0");
-        self.line(depth, "pcmpeqb\t%xmm1, %xmm0");
-        self.line(depth, "pmovmskb\t%xmm0, %eax");
-        self.line(depth, "testl\t%eax, %eax");
-        self.line(depth, &format!("jnz\t{low_hit}"));
-        self.line(depth, "addl\t$16, %ebx");
-        self.line(depth, &format!("jmp\t{low}"));
-        self.line(depth, &format!("{low_hit}:"));
-        self.line(depth, "bsfl\t%eax, %eax");
-        self.line(depth, "addl\t%eax, %ebx");
-        self.line(depth, &format!("jmp\t{done}"));
-
-        self.line(depth, &format!("{low_tail}:"));
-        self.line(depth, "testl\t%eax, %eax");
-        self.line(depth, &format!("je\t{wrap}"));
-        self.line(depth, "cmpb\t$0, (%rbx,%r9)");
-        self.line(depth, &format!("je\t{done}"));
-        self.line(depth, "incl\t%ebx");
-        self.line(depth, &format!("jmp\t{low}"));
-
-        // A whole lap without a zero: the source loop would repeat forever.
-        self.line(depth, &format!("{wrap}:"));
-        self.line(depth, "movl\t%edi, %ebx");
-        self.line(depth, &format!("jmp\t{high}"));
-        self.line(depth, &format!("{done}:"));
-    }
-
-    /// SSE2 scan for a full tape, stride -1, target 0, scanning backwards.
-    ///
-    /// A chunk ending at the pointer is `[ptr - 15, ptr]`; the first zero in
-    /// scan order is therefore the *highest* set bit in the mask (`bsrl`).
-    /// Chunks never cross below cell 0; the last 15 cells use scalar checks,
-    /// and the scalar step wraps with a 16-bit add. That is exactly the
-    /// backward scan order, including the infinite case.
-    fn emit_scan_sse_backward(&mut self, depth: usize) {
-        let top = self.label();
-        let hit = self.label();
-        let scalar = self.label();
-        let done = self.label();
-
-        self.line(
-            depth,
-            "pxor\t%xmm1, %xmm1\t\t# zero bytes to compare against",
-        );
-        self.line(depth, &format!("{top}:"));
-        self.line(depth, "cmpl\t$15, %ebx");
-        self.line(depth, &format!("jb\t{scalar}"));
-        self.line(depth, "movdqu\t-15(%rbx,%r9), %xmm0");
-        self.line(depth, "pcmpeqb\t%xmm1, %xmm0");
-        self.line(depth, "pmovmskb\t%xmm0, %eax");
-        self.line(depth, "testl\t%eax, %eax");
-        self.line(depth, &format!("jnz\t{hit}"));
-        self.line(depth, "subl\t$16, %ebx");
-        self.line(depth, &format!("jmp\t{top}"));
-        self.line(depth, &format!("{hit}:"));
-        // Highest set bit = closest zero in the backwards direction.
-        self.line(depth, "bsrl\t%eax, %eax");
-        self.line(depth, "subl\t$15, %ebx");
-        self.line(depth, "addl\t%eax, %ebx");
-        self.line(depth, &format!("jmp\t{done}"));
-
-        self.line(depth, &format!("{scalar}:"));
-        self.line(depth, "cmpb\t$0, (%rbx,%r9)");
-        self.line(depth, &format!("je\t{done}"));
-        // `addw` wraps cell 0 to cell 65,535, unlike a 32-bit subtract.
-        self.line(depth, "addw\t$-1, %bx");
-        self.line(depth, &format!("jmp\t{top}"));
-        self.line(depth, &format!("{done}:"));
-    }
-
     fn emit_ops(&mut self, ops: &[Op], cfg: &Config, depth: usize) {
         let mask = cfg.semantics.tape_mask();
 
-        for op in ops {
+        let mut op_index = 0;
+        while op_index < ops.len() {
+            let op = &ops[op_index];
+            let mut consumed = 1;
             match &op.kind {
                 Kind::Add(delta) => {
                     let cell = self.cell("%rbx");
@@ -1263,17 +1565,25 @@ impl Generator {
                     self.line(depth, &text);
                 }
                 Kind::Set(value) => {
-                    let source = if *value == 0 {
-                        self.zero().to_string()
+                    if *value == 0 && self.fold && self.tape_alias && op_index + 1 < ops.len() {
+                        consumed = self.emit_zero_run(ops, op_index, depth);
                     } else {
-                        format!("${value}")
-                    };
-                    let text = format!("movb\t{source}, {}", self.cell("%rbx"));
-                    self.line(depth, &text);
+                        let source = if *value == 0 {
+                            self.zero().to_string()
+                        } else {
+                            format!("${value}")
+                        };
+                        let text = format!("movb\t{source}, {}", self.cell("%rbx"));
+                        self.line(depth, &text);
+                    }
                 }
                 Kind::Clear => {
-                    let text = format!("movb\t{}, {}", self.zero(), self.cell("%rbx"));
-                    self.line(depth, &text);
+                    if self.fold && self.tape_alias && op_index + 1 < ops.len() {
+                        consumed = self.emit_zero_run(ops, op_index, depth);
+                    } else {
+                        let text = format!("movb\t{}, {}", self.zero(), self.cell("%rbx"));
+                        self.line(depth, &text);
+                    }
                 }
                 Kind::GuardedClear(offsets) => {
                     let skip = self.label();
@@ -1303,20 +1613,24 @@ impl Generator {
                         // canonicalised so it never leaves the alias window.
                         let source = self.cell("%rbx");
                         self.line(depth, &format!("movzbl\t{source}, %ecx\t# source value"));
+                        let mut cached_factor: Option<u8> = None;
                         for (offset, factor) in moves {
                             // `*offset` is a wrapping `u16`: reinterpret it as
                             // `i16` (65535 -> -1) before adding the folded
                             // displacement, never format it as a positive u16.
                             let disp = canonical_disp(i32::from(*offset as i16) + self.deferred);
-                            let target = format!("{disp}(%rbx,%r9)");
+                            let target = indexed("%rbx", disp);
                             if *factor == 1 {
                                 self.line(depth, &format!("addb\t%cl, {target}"));
                             } else if self.signed_imul && *factor == 255 {
                                 // `-1`: one byte shorter than multiply + add.
                                 self.line(depth, &format!("subb\t%cl, {target}"));
                             } else {
-                                let text = imul_imm(*factor, self.signed_imul);
-                                self.line(depth, &text);
+                                if cached_factor != Some(*factor) {
+                                    let text = imul_imm(*factor, self.signed_imul);
+                                    self.line(depth, &text);
+                                    cached_factor = Some(*factor);
+                                }
                                 self.line(depth, &format!("addb\t%al, {target}"));
                             }
                         }
@@ -1328,6 +1642,7 @@ impl Generator {
                     } else {
                         let text = format!("movzbl\t{}, %ecx", self.cell("%rbx"));
                         self.line(depth, &text);
+                        let mut cached_factor: Option<u8> = None;
                         for (offset, factor) in moves {
                             if mask == 0xFFFF {
                                 // `movl` zeroes rdx's upper half and the 16-bit add
@@ -1345,8 +1660,11 @@ impl Generator {
                             } else if self.signed_imul && *factor == 255 {
                                 self.line(depth, &format!("subb\t%cl, {target}"));
                             } else {
-                                let text = imul_imm(*factor, self.signed_imul);
-                                self.line(depth, &text);
+                                if cached_factor != Some(*factor) {
+                                    let text = imul_imm(*factor, self.signed_imul);
+                                    self.line(depth, &text);
+                                    cached_factor = Some(*factor);
+                                }
                                 self.line(depth, &format!("addb\t%al, {target}"));
                             }
                         }
@@ -1367,18 +1685,12 @@ impl Generator {
                     self.line(depth, "testb\t%cl, %cl");
                     self.line(depth, &format!("je\t{skip}"));
                     for (offset, table) in tables {
-                        let index = self.consts.len();
-                        self.consts.push(table.clone());
-                        if self.tape_alias {
+                        let (index, bitmap_value) = self.intern_table(table);
+                        let target = if self.tape_alias {
                             // The four-way alias makes the wrapped target a
                             // signed displacement, exactly as for `MulAdd`.
                             let disp = canonical_disp(i32::from(*offset as i16) + self.deferred);
-                            let target = format!("{disp}(%rbx,%r9)");
-                            // The binary is non-PIE, so the table label is a
-                            // 32-bit absolute displacement and needs no base
-                            // register or `leaq`.
-                            self.line(depth, &format!("movzbl\t.Lconst_{index}(,%rcx), %eax"));
-                            self.line(depth, &format!("addb\t%al, {target}"));
+                            indexed("%rbx", disp)
                         } else {
                             // Mirror `MulAdd`'s non-aliased pointer arithmetic.
                             if mask == 0xFFFF {
@@ -1388,20 +1700,39 @@ impl Generator {
                                 self.line(depth, &format!("leal\t{}(%rbx), %edx", *offset as i16));
                                 self.line(depth, &format!("andl\t${mask}, %edx"));
                             }
-                            let target = self.cell("%rdx");
+                            self.cell("%rdx")
+                        };
+                        if let Some(value) = bitmap_value {
+                            self.line(depth, &format!("btl\t%ecx, .Lconst_{index}(%rip)"));
+                            match value {
+                                1 => self.line(depth, "setc\t%al"),
+                                255 => self.line(depth, "sbbl\t%eax, %eax"),
+                                _ => {
+                                    self.line(depth, "sbbl\t%eax, %eax");
+                                    self.line(depth, &format!("andb\t${value}, %al"));
+                                }
+                            }
+                        } else if self.tape_alias {
+                            // The binary is non-PIE, so the table label is a
+                            // 32-bit absolute displacement and needs no base
+                            // register or `leaq`.
+                            self.line(depth, &format!("movzbl\t.Lconst_{index}(,%rcx), %eax"));
+                        } else {
                             self.line(depth, &format!("leaq\t.Lconst_{index}(%rip), %r11"));
                             self.line(depth, "movzbl\t(%r11,%rcx), %eax");
-                            self.line(depth, &format!("addb\t%al, {target}"));
                         }
+                        self.line(depth, &format!("addb\t%al, {target}"));
                     }
                     self.line(depth, &format!("movb\t$0, {source}\t# clear control"));
                     self.line(depth, &format!("{skip}:"));
                 }
                 // `flush_out` (and `refill_in` in the `In` branch) preserve
-                // %rbx and %r9, so a folded displacement may safely stay
+                // %rbx and %rbp, so a folded displacement may safely stay
                 // pending across any of the I/O operations.
                 Kind::Out => {
                     if self.out_helper {
+                        self.flush(depth);
+                        self.out_cur_used = true;
                         self.line(depth, "call\tout_cur");
                     } else {
                         let skip = self.label();
@@ -1421,8 +1752,7 @@ impl Generator {
                     if self.uses_out {
                         self.line(depth, "call\tflush_out");
                     }
-                    let index = self.consts.len();
-                    self.consts.push(bytes.clone());
+                    let index = self.intern_const(bytes);
                     let again = self.label();
                     let done = self.label();
                     self.line(depth, &format!("leaq\t.Lconst_{index}(%rip), %rsi"));
@@ -1442,6 +1772,8 @@ impl Generator {
                 }
                 Kind::In => {
                     if self.in_helper {
+                        self.flush(depth);
+                        self.in_cur_used = true;
                         self.line(depth, "call\tin_cur");
                     } else {
                         let buffered = self.label();
@@ -1505,9 +1837,10 @@ impl Generator {
 
             // Body operations carry their own trace points, and the loop test
             // is traced above, so `Loop` and its `Scan` lowering add none here.
-            if !matches!(op.kind, Kind::Loop(_) | Kind::Scan { .. }) {
+            if consumed == 1 && !matches!(op.kind, Kind::Loop(_) | Kind::Scan { .. }) {
                 self.trace_point(op.src, cfg, depth);
             }
+            op_index += consumed;
         }
     }
 
@@ -1543,17 +1876,19 @@ in_buf:
         }
         if !self.consts.is_empty() {
             text.push_str("\n\t.section .rodata\n");
-            for (index, bytes) in self.consts.iter().enumerate() {
+            for (index, blob) in self.consts.iter().enumerate() {
                 text.push_str(&format!(".Lconst_{index}:\n"));
-                append_bytes(&mut text, bytes);
+                match blob {
+                    ConstBlob::Full(bytes) => append_bytes(&mut text, bytes),
+                    ConstBlob::Bitmap { bitmap, .. } => append_bytes(&mut text, bitmap),
+                }
             }
         }
         if self.tape_alias {
-            // Name for memfd_create and the failure diagnostic. Both are only
-            // referenced by the aliased prelude.
-            text.push_str("\n\t.section .rodata\n.Ltape_name:\n\t.asciz\t\"tape\"\n");
-            text.push_str(".Ltape_diag:\n");
+            // The diagnostic doubles as the NUL-terminated memfd name.
+            text.push_str("\n\t.section .rodata\n.Ltape_diag:\n");
             append_bytes(&mut text, ALIAS_DIAG.as_bytes());
+            text.push_str("\t.byte\t0\n");
         }
         self.asm.push_str(&text);
 
@@ -1635,8 +1970,8 @@ mod tests {
     #[test]
     fn emits_core_moves() {
         let asm = asm_for("+>+.");
-        assert!(asm.contains("incb\t(%rbx,%r9)"));
-        assert!(asm.contains("addw\t$1, %bx"));
+        assert!(asm.contains("incb\t(%rbx,%rbp)"));
+        assert!(asm.contains("incw\t%bx"));
         assert!(!asm.contains("andl\t$65535"));
         assert!(asm.contains("call\tflush_out"));
         assert!(asm.contains("syscall"));
@@ -1645,10 +1980,10 @@ mod tests {
     #[test]
     fn unit_adds_use_inc_and_dec() {
         let asm = asm_for("+>-");
-        assert!(asm.contains("incb\t(%rbx,%r9)"));
-        assert!(asm.contains("decb\t(%rbx,%r9)"));
-        assert!(!asm.contains("addb\t$1, (%rbx,%r9)"));
-        assert!(!asm.contains("addb\t$-1, (%rbx,%r9)"));
+        assert!(asm.contains("incb\t(%rbx,%rbp)"));
+        assert!(asm.contains("decb\t(%rbx,%rbp)"));
+        assert!(!asm.contains("addb\t$1, (%rbx,%rbp)"));
+        assert!(!asm.contains("addb\t$-1, (%rbx,%rbp)"));
 
         // Every other delta keeps the signed imm8 form. Build the ops directly:
         // `-O0` lowering emits one `Add(1)` per `+`, and the fold pass would
@@ -1657,8 +1992,8 @@ mod tests {
             &[ir::Op::new(Kind::Add(3), 0), ir::Op::new(Kind::Add(254), 0)],
             &Config::default(),
         );
-        assert!(other.contains("addb\t$3, (%rbx,%r9)"));
-        assert!(other.contains("addb\t$-2, (%rbx,%r9)"));
+        assert!(other.contains("addb\t$3, (%rbx,%rbp)"));
+        assert!(other.contains("addb\t$-2, (%rbx,%rbp)"));
     }
 
     #[test]
@@ -1702,7 +2037,7 @@ mod tests {
         // The buffer is far below 4 GiB, so the EINTR check only needs the
         // low half; the return value itself stays 64-bit for the sign test.
         assert!(asm.contains("cmpl\t$-4, %eax"));
-        assert!(asm.contains("testq\t%rax, %rax"));
+        assert!(asm.contains("testl\t%eax, %eax"));
         assert!(asm.contains("je\t.Lflush_write"));
         assert!(asm.contains("je\t.Lrefill_read"));
         // A short write must continue from where it stopped, not drop the rest.
@@ -1748,12 +2083,12 @@ mod tests {
             ir::Op::new(Kind::MulAdd(vec![(1, 1)]), 0),
         ];
         let asm = asm_ops(&ops, &Config::default());
-        assert!(asm.contains("addw\t$1, %bx"));
+        assert!(asm.contains("incw\t%bx"));
         assert!(!asm.contains("andl\t$65535"));
         assert!(asm.contains("movl\t%ebx, %edx"));
         assert!(asm.contains("addw\t$1, %dx"));
-        assert!(asm.contains("addb\t%cl, (%rdx,%r9)"));
-        assert!(!asm.contains(".Ltape_name"));
+        assert!(asm.contains("addb\t%cl, (%rdx,%rbp)"));
+        assert!(!asm.contains(".Ltape_diag:"));
         assert!(!asm.contains(".Ltape_diag:"));
     }
 
@@ -1762,17 +2097,17 @@ mod tests {
         let ops = alias_mul_add(vec![(1, 1), (2, 3), (65535, 1), (0, 1)]);
         let asm = asm_ops(&ops, &Config::default());
 
-        assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"));
+        assert!(asm.contains("movzbl\t(%rbx,%rbp), %ecx"));
         // Factor one is a direct byte add; larger factors scale `ecx` first.
-        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"));
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%rbp)"));
         assert!(asm.contains("imull\t$3, %ecx, %eax"));
-        assert!(asm.contains("addb\t%al, 2(%rbx,%r9)"));
+        assert!(asm.contains("addb\t%al, 2(%rbx,%rbp)"));
         // 65535 is -1 as a signed 16-bit displacement, reaching the last cell
         // through the copy before the current one.
-        assert!(asm.contains("addb\t%cl, -1(%rbx,%r9)"));
+        assert!(asm.contains("addb\t%cl, -1(%rbx,%rbp)"));
         // Offset zero still adds, then the source is cleared last.
-        assert!(asm.contains("addb\t%cl, 0(%rbx,%r9)"));
-        assert!(asm.contains("movb\t$0, (%rbx,%r9)"));
+        assert!(asm.contains("addb\t%cl, (%rbx,%rbp)"));
+        assert!(asm.contains("movb\t$0, (%rbx,%rbp)"));
 
         // No per-target pointer arithmetic on the alias path.
         assert!(!asm.contains("movl\t%ebx, %edx"));
@@ -1785,9 +2120,9 @@ mod tests {
         let ops = alias_mul_add(vec![(0, 1), (1, 2)]);
         let asm = asm_ops(&ops, &Config::default());
 
-        let read = asm.find("movzbl\t(%rbx,%r9), %ecx").expect("source read");
-        let add = asm.find("addb\t%cl, 0(%rbx,%r9)").expect("in-place target");
-        let clear = asm.find("movb\t$0, (%rbx,%r9)").expect("source clear");
+        let read = asm.find("movzbl\t(%rbx,%rbp), %ecx").expect("source read");
+        let add = asm.find("addb\t%cl, (%rbx,%rbp)").expect("in-place target");
+        let clear = asm.find("movb\t$0, (%rbx,%rbp)").expect("source clear");
         assert!(read < add && add < clear, "{asm}");
     }
 
@@ -1802,12 +2137,12 @@ mod tests {
         )];
         let asm = asm_ops(&ops, &Config::default());
 
-        let read = asm.find("movzbl\t(%rbx,%r9), %ecx").expect("control read");
+        let read = asm.find("movzbl\t(%rbx,%rbp), %ecx").expect("control read");
         let test = asm.find("testb\t%cl, %cl").expect("zero test");
         let branch = asm.find("je\t.Lprogram_0").expect("fast-path branch");
         let load = asm.find("movzbl\t(%r11,%rcx), %eax").expect("table load");
-        let add = asm.find("addb\t%al, (%rdx,%r9)").expect("table add");
-        let clear = asm.find("movb\t$0, (%rbx,%r9)").expect("control clear");
+        let add = asm.find("addb\t%al, (%rdx,%rbp)").expect("table add");
+        let clear = asm.find("movb\t$0, (%rbx,%rbp)").expect("control clear");
         assert!(
             read < test && test < branch && branch < load && load < add && add < clear,
             "{asm}"
@@ -1831,7 +2166,7 @@ mod tests {
 
         assert!(asm.contains("movl\t$319, %eax"), "alias prelude selected");
         assert!(asm.contains("movzbl\t.Lconst_0(,%rcx), %eax"));
-        assert!(asm.contains("addb\t%al, 1(%rbx,%r9)"));
+        assert!(asm.contains("addb\t%al, 1(%rbx,%rbp)"));
         assert!(!asm.contains("leaq\t.Lconst_0(%rip), %r11"));
     }
 
@@ -1841,9 +2176,9 @@ mod tests {
         assert!(asm.contains("movl\t$319, %eax"));
         assert!(asm.contains("movl\t$77, %eax"));
         assert!(asm.contains("movl\t$262144, %esi"));
-        assert!(asm.contains("leaq\t.Ltape_name(%rip), %rdi"));
-        assert!(asm.contains(".Ltape_name:"));
-        assert!(asm.contains("\t.asciz\t\"tape\""));
+        assert!(asm.contains("leaq\t.Ltape_diag(%rip), %rdi"));
+        assert!(asm.contains(".Ltape_diag:"));
+        assert!(!asm.contains(".Ltape_setup_close"));
         assert!(asm.contains("movq\t%r12, %rdi"));
         // Four MAP_SHARED|MAP_FIXED copies from one mapping loop, then the
         // centred base.
@@ -1851,19 +2186,19 @@ mod tests {
         assert!(asm.contains(".Ltape_setup_map:"));
         assert!(asm.contains("cmpl\t$4, %ebx"));
         assert!(asm.contains("jne\t.Ltape_setup_map"));
-        assert!(asm.contains("addq\t$65536, %r9"));
+        assert!(asm.contains("leaq\t65536(%r12), %rbp"));
         // Failure aborts; the displaced stores must never run on `.bss`.
         assert!(asm.contains(".Ltape_setup_fallback:"));
         assert!(asm.contains(".Ltape_diag:"));
-        assert!(!asm.contains("leaq\ttape(%rip), %r9"));
+        assert!(!asm.contains("leaq\ttape(%rip), %rbp"));
     }
 
     #[test]
     fn small_programs_do_not_pay_for_the_alias() {
         let asm = asm_for("+>+");
-        assert!(asm.contains("leaq\ttape(%rip), %r9"));
+        assert!(asm.contains("leaq\ttape(%rip), %rbp"));
         assert!(!asm.contains("movl\t$319, %eax"));
-        assert!(!asm.contains(".Ltape_name"));
+        assert!(!asm.contains(".Ltape_diag:"));
         assert!(!asm.contains(".Ltape_setup_fallback:"));
         assert!(!asm.contains(".Ltape_diag:"));
     }
@@ -1881,8 +2216,8 @@ mod tests {
         }
         let source = format!(",[{}]>.", body);
         let asm = emit_asm(&source, &Config::default());
-        assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"));
-        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"));
+        assert!(asm.contains("movzbl\t(%rbx,%rbp), %ecx"));
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%rbp)"));
         assert!(!asm.contains("movl\t%ebx, %edx"));
         assert!(!asm.contains("addw\t$1, %dx"));
     }
@@ -1898,13 +2233,13 @@ mod tests {
         assert!(asm.contains(&format!("movl\t${}, %edx", ALIAS_DIAG.len())));
         assert!(asm.contains("movl\t$2, %edi"));
         assert!(asm.contains("movl\t$60, %eax"));
-        assert!(!asm.contains("leaq\ttape(%rip), %r9"));
+        assert!(!asm.contains("leaq\ttape(%rip), %rbp"));
     }
 
     #[test]
     fn small_muladd_programs_keep_the_bss_path() {
         let asm = emit_asm("<,[>+<-]>.", &Config::default());
-        assert!(asm.contains("leaq\ttape(%rip), %r9"));
+        assert!(asm.contains("leaq\ttape(%rip), %rbp"));
         assert!(asm.contains("movl\t%ebx, %edx"));
         assert!(!asm.contains(".Ltape_setup_fallback:"));
         assert!(!asm.contains(".Ltape_diag:"));
@@ -1923,12 +2258,12 @@ mod tests {
         let asm = asm_ops(&ops, &cfg);
 
         assert!(!asm.contains("memfd_create"));
-        assert!(!asm.contains(".Ltape_name"));
+        assert!(!asm.contains(".Ltape_diag:"));
         assert!(!asm.contains("65536"));
         assert!(asm.contains("leal\t1(%rbx), %edx"));
         assert!(asm.contains("andl\t$15, %edx"));
-        assert!(asm.contains("addb\t%cl, (%rdx,%r9)"));
-        assert!(asm.contains("movb\t$0, (%rbx,%r9)"));
+        assert!(asm.contains("addb\t%cl, (%rdx,%rbp)"));
+        assert!(asm.contains("movb\t$0, (%rbx,%rbp)"));
     }
 
     #[test]
@@ -1937,8 +2272,8 @@ mod tests {
         let asm = asm_ops(&ops, &trace_cfg());
 
         assert!(!asm.contains("memfd_create"));
-        assert!(!asm.contains(".Ltape_name"));
-        assert!(!asm.contains("(%rbx,%r9)"));
+        assert!(!asm.contains(".Ltape_diag:"));
+        assert!(!asm.contains("(%rbx,%rbp)"));
         assert!(asm.contains("movl\t%ebx, %edx"));
         assert!(asm.contains("addw\t$1, %dx"));
         assert!(asm.contains("addb\t%cl, tape(%rdx)"));
@@ -1969,19 +2304,19 @@ mod tests {
     fn untraced_programs_use_a_tape_base_register() {
         let plain = asm_for("+>+");
         // No MulAdd targets: the program keeps the plain .bss base.
-        assert!(plain.contains("leaq\ttape(%rip), %r9"));
-        assert!(!plain.contains("addq\t$65536, %r9"));
-        assert!(plain.contains("(%rbx,%r9)"));
+        assert!(plain.contains("leaq\ttape(%rip), %rbp"));
+        assert!(!plain.contains("addq\t$65536, %rbp"));
+        assert!(plain.contains("(%rbx,%rbp)"));
 
-        // Enough MulAdd targets: r9 points at the middle alias copy.
+        // Enough MulAdd targets: rbp points at the middle alias copy.
         let alias = asm_ops(&alias_mul_add(vec![(1, 1)]), &Config::default());
-        assert!(alias.contains("addq\t$65536, %r9"));
-        assert!(alias.contains("(%rbx,%r9)"));
+        assert!(alias.contains("leaq\t65536(%r12), %rbp"));
+        assert!(alias.contains("(%rbx,%rbp)"));
 
         let traced = emit_asm("+>+", &trace_cfg());
         assert!(traced.contains("tape(%rbx)"));
-        assert!(!traced.contains("(%rbx,%r9)"));
-        assert!(!traced.contains("leaq\ttape(%rip), %r9"));
+        assert!(!traced.contains("(%rbx,%rbp)"));
+        assert!(!traced.contains("leaq\ttape(%rip), %rbp"));
     }
 
     #[test]
@@ -2014,7 +2349,7 @@ mod tests {
         // A full lap without a zero restarts at the saved lap start, so the
         // scan can never silently terminate.
         assert!(asm.contains("movl\t%edi, %ebx"));
-        assert!(asm.contains("jl\t.Lprogram_"));
+        assert!(asm.contains(".Lscan_fwd0:"));
 
         // Traced builds must keep the old loop shape.
         let traced = asm_ops(&scan, &trace_cfg());
@@ -2033,23 +2368,21 @@ mod tests {
             )],
             &Config::default(),
         );
-        assert!(back.contains("movdqu\t-15(%rbx,%r9), %xmm0"));
+        assert!(back.contains("movdqu\t-15(%rbx,%rbp), %xmm0"));
         assert!(back.contains("bsrl\t%eax, %eax"));
         assert!(back.contains("addw\t$-1, %bx"));
     }
 
     #[test]
     fn scan_inlining_is_size_gated() {
-        // At the limit the SSE path is still inlined at every site.
+        // At the limit every site calls the shared SSE routine, emitted once.
         let fast = asm_ops(&repeated_scans(SCAN_INLINE_SITE_LIMIT), &Config::default());
-        // Each inlined forward scan has a high-lap and a low-lap block.
+        assert_eq!(fast.matches(".Lscan_fwd0:").count(), 1);
+        assert_eq!(fast.matches("pcmpeqb\t%xmm1, %xmm0").count(), 1);
+        assert_eq!(fast.matches("pmovmskb\t%xmm0, %eax").count(), 1);
         assert_eq!(
-            fast.matches("pcmpeqb\t%xmm1, %xmm0").count(),
-            2 * SCAN_INLINE_SITE_LIMIT
-        );
-        assert_eq!(
-            fast.matches("pmovmskb\t%xmm0, %eax").count(),
-            2 * SCAN_INLINE_SITE_LIMIT
+            fast.matches("call\t.Lscan_fwd0").count(),
+            SCAN_INLINE_SITE_LIMIT
         );
 
         // One site over the limit switches every scan to the scalar loop.
@@ -2059,12 +2392,13 @@ mod tests {
         );
         assert!(!scalar.contains("pcmpeqb"), "{scalar}");
         assert!(!scalar.contains("pmovmskb"), "{scalar}");
+        assert!(!scalar.contains(".Lscan_fwd0"), "{scalar}");
         assert_eq!(
-            scalar.matches("cmpb\t$0, (%rbx,%r9)").count(),
+            scalar.matches("cmpb\t$0, (%rbx,%rbp)").count(),
             SCAN_INLINE_SITE_LIMIT + 1
         );
-        // The scalar scan steps with the ordinary 16-bit add.
-        assert!(scalar.contains("addw\t$1, %bx"));
+        // The scalar scan uses the compact one-byte pointer step on a full tape.
+        assert!(scalar.contains("incw\t%bx"));
     }
 
     #[test]
@@ -2075,8 +2409,8 @@ mod tests {
         let asm = asm_ops(&ops, &Config::default());
 
         assert!(!asm.contains("pcmpeqb"), "{asm}");
-        assert!(asm.contains("cmpb\t$0, (%rbx,%r9)"));
-        assert!(asm.contains("addw\t$1, %bx"));
+        assert!(asm.contains("cmpb\t$0, (%rbx,%rbp)"));
+        assert!(asm.contains("incw\t%bx"));
     }
 
     #[test]
@@ -2093,7 +2427,7 @@ mod tests {
         );
         // One pointer update per block, not per checked cell.
         assert!(asm.contains("addw\t$72, %bx"));
-        assert!(asm.contains("cmpb\t$0, 63(%rbx,%r9)"));
+        assert!(asm.contains("cmpb\t$0, 63(%rbx,%rbp)"));
         assert!(asm.contains("je\t.Lprogram_"));
         // Boundary cells fall back to a scalar step that wraps with addw.
         assert!(asm.contains("addw\t$9, %bx"));
@@ -2109,7 +2443,7 @@ mod tests {
             )],
             &Config::default(),
         );
-        assert!(back.contains("cmpb\t$0, -63(%rbx,%r9)"));
+        assert!(back.contains("cmpb\t$0, -63(%rbx,%rbp)"));
         assert!(back.contains("jb\t.Lprogram_"));
     }
 
@@ -2179,7 +2513,7 @@ mod tests {
         assert!(asm.contains("movb\t%al, %dl"), "{asm}");
         assert!(asm.contains("addw\t$4, %bx"), "{asm}");
         // The generic rotated loop would decrement the tape cell in memory.
-        assert!(!asm.contains("decb\t(%rbx,%r9)"), "{asm}");
+        assert!(!asm.contains("decb\t(%rbx,%rbp)"), "{asm}");
     }
 
     #[test]
@@ -2344,8 +2678,8 @@ mod tests {
         assert!(asm.contains("addw\t$2, %bx"), "{asm}");
         // The body reads its cell through the folded displacement, while the
         // rotated test reads the canonical cell it re-enters at.
-        assert!(asm.contains("addb\t$3, 2(%rbx,%r9)"), "{asm}");
-        assert!(asm.contains("cmpb\t$0, (%rbx,%r9)"), "{asm}");
+        assert!(asm.contains("addb\t$3, 2(%rbx,%rbp)"), "{asm}");
+        assert!(asm.contains("cmpb\t$0, (%rbx,%rbp)"), "{asm}");
     }
 
     #[test]
@@ -2356,9 +2690,9 @@ mod tests {
         ops.push(ir::Op::new(Kind::MulAdd(vec![(65_535, 1), (0, 1)]), 0));
         let asm = asm_ops(&ops, &Config::default());
 
-        assert!(asm.contains("movzbl\t5(%rbx,%r9), %ecx"), "{asm}");
-        assert!(asm.contains("addb\t%cl, 4(%rbx,%r9)"), "{asm}");
-        assert!(asm.contains("addb\t%cl, 5(%rbx,%r9)"), "{asm}");
+        assert!(asm.contains("movzbl\t5(%rbx,%rbp), %ecx"), "{asm}");
+        assert!(asm.contains("addb\t%cl, 4(%rbx,%rbp)"), "{asm}");
+        assert!(asm.contains("addb\t%cl, 5(%rbx,%rbp)"), "{asm}");
         assert!(!asm.contains("65535("), "{asm}");
     }
 
@@ -2379,9 +2713,9 @@ mod tests {
         // Flush at the scan boundary, then the scan addresses the canonical
         // pointer and updates it itself.
         assert!(asm.contains("addw\t$7, %bx"), "{asm}");
-        assert!(asm.contains("movdqu\t(%rbx,%r9), %xmm0"), "{asm}");
+        assert!(asm.contains("movdqu\t(%rbx,%rbp), %xmm0"), "{asm}");
         // The add after the scan starts from displacement zero again.
-        assert!(asm.contains("addb\t$3, (%rbx,%r9)"), "{asm}");
+        assert!(asm.contains("addb\t$3, (%rbx,%rbp)"), "{asm}");
     }
 
     #[test]
@@ -2390,9 +2724,9 @@ mod tests {
 
         // Full tape without enough `MulAdd` targets: no alias, no folding.
         let plain = asm_ops(&ops, &Config::default());
-        assert!(plain.contains("addw\t$1, %bx"), "{plain}");
-        assert!(plain.contains("movb\t$1, (%rbx,%r9)"), "{plain}");
-        assert!(!plain.contains("movb\t$1, 1(%rbx,%r9)"), "{plain}");
+        assert!(plain.contains("incw\t%bx"), "{plain}");
+        assert!(plain.contains("movb\t$1, (%rbx,%rbp)"), "{plain}");
+        assert!(!plain.contains("movb\t$1, 1(%rbx,%rbp)"), "{plain}");
 
         // A narrow tape keeps the masked pointer and never folds.
         let small_cfg = Config {
@@ -2405,12 +2739,11 @@ mod tests {
         let small = asm_ops(&ops, &small_cfg);
         assert!(small.contains("leal\t1(%rbx), %ebx"), "{small}");
         assert!(small.contains("andl\t$15, %ebx"), "{small}");
-        assert!(small.contains("movb\t$1, (%rbx,%r9)"), "{small}");
+        assert!(small.contains("movb\t$1, (%rbx,%rbp)"), "{small}");
 
-        // The tracer clobbers `r9`, so traced builds keep the absolute tape
-        // and emit the move directly.
+        // The tracer keeps the absolute tape and emits the move directly.
         let traced = asm_ops(&ops, &trace_cfg());
-        assert!(traced.contains("addw\t$1, %bx"), "{traced}");
+        assert!(traced.contains("incw\t%bx"), "{traced}");
         assert!(traced.contains("movb\t$1, tape(%rbx)"), "{traced}");
     }
 
@@ -2436,11 +2769,11 @@ mod tests {
         }
         assert!(crate::ir::count(&large) > FOLD_MAX_OPS);
         let asm = asm_ops(&large, &Config::default());
-        assert_eq!(asm.matches("addw\t$1, %bx").count(), FOLD_MAX_OPS, "{asm}");
+        assert_eq!(asm.matches("incw\t%bx").count(), FOLD_MAX_OPS, "{asm}");
         assert!(!asm.contains("addw\t$4096, %bx"), "{asm}");
         // The aliased MulAdd keeps canonical displacements when folding is off.
-        assert!(asm.contains("movzbl\t(%rbx,%r9), %ecx"), "{asm}");
-        assert!(asm.contains("addb\t%cl, 1(%rbx,%r9)"), "{asm}");
+        assert!(asm.contains("movzbl\t(%rbx,%rbp), %ecx"), "{asm}");
+        assert!(asm.contains("addb\t%cl, 1(%rbx,%rbp)"), "{asm}");
     }
 
     /// `count` output sites, enough to select the shared output routine.
@@ -2505,18 +2838,18 @@ mod tests {
         assert_eq!(four.matches("call\tin_cur").count(), 4, "{four}");
         assert_eq!(four.matches("call\trefill_in").count(), 1, "{four}");
         // The helper stores through the same canonical cell form and returns.
-        assert!(four.contains("\tmovb\t%al, (%rbx,%r9)\n\tret\n"), "{four}");
+        assert!(four.contains("\tmovb\t%al, (%rbx,%rbp)\n\tret\n"), "{four}");
 
-        // Four input sites alone are not enough: cat-shaped programs keep the
-        // inline read because they have no bulk-output gate.
+        // Four input sites are enough with or without output sites.
         let mut inline = (0..4).map(|_| ir::Op::new(Kind::In, 0)).collect::<Vec<_>>();
         inline.push(ir::Op::new(Kind::Out, 0));
         let inline = asm_ops(&inline, &Config::default());
-        assert!(!inline.contains("in_cur:"), "{inline}");
+        assert_eq!(inline.matches("in_cur:").count(), 1, "{inline}");
+        assert_eq!(inline.matches("call\tin_cur").count(), 4, "{inline}");
     }
 
     #[test]
-    fn compact_pointer_steps_are_gated_to_bulk_output() {
+    fn compact_pointer_steps_are_used_on_a_full_tape() {
         let small = asm_ops(
             &[
                 ir::Op::new(Kind::Move(1), 0),
@@ -2524,10 +2857,9 @@ mod tests {
             ],
             &Config::default(),
         );
-        assert!(small.contains("addw\t$1, %bx"), "{small}");
-        assert!(small.contains("addw\t$-1, %bx"), "{small}");
-        assert!(!small.contains("incw"), "{small}");
-        assert!(!small.contains("decw"), "{small}");
+        assert!(small.contains("incw\t%bx"), "{small}");
+        assert!(small.contains("decw\t%bx"), "{small}");
+        assert!(!small.contains("addw\t$1, %bx"), "{small}");
 
         let bulk = asm_ops(
             &bulk_ops(vec![
@@ -2554,12 +2886,16 @@ mod tests {
 
         let bulk = asm_ops(&bulk_ops(stores.clone()), &Config::default());
         assert!(bulk.contains("xorl\t%r12d, %r12d"), "{bulk}");
-        assert_eq!(bulk.matches("movb\t%r12b, (%rbx,%r9)").count(), 6, "{bulk}");
-        assert!(!bulk.contains("movb\t$0, (%rbx,%r9)"), "{bulk}");
+        assert_eq!(
+            bulk.matches("movb\t%r12b, (%rbx,%rbp)").count(),
+            6,
+            "{bulk}"
+        );
+        assert!(!bulk.contains("movb\t$0, (%rbx,%rbp)"), "{bulk}");
 
         let small = asm_ops(&stores, &Config::default());
         assert!(!small.contains("xorl\t%r12d, %r12d"), "{small}");
-        assert_eq!(small.matches("movb\t$0, (%rbx,%r9)").count(), 6, "{small}");
+        assert_eq!(small.matches("movb\t$0, (%rbx,%rbp)").count(), 6, "{small}");
 
         // Traced builds use `%r12` as the source offset, so the zero register
         // must stay off even when the program has bulk output.
@@ -2583,29 +2919,28 @@ mod tests {
         let zero = asm.find("xorl\t%r12d, %r12d").unwrap();
         assert!(done < zero, "zeroing must follow the alias setup:\n{asm}");
         // The prelude still uses `r12` as its reserved base before zeroing it.
-        assert!(asm.find("movq\t%r12, %r9").unwrap() < zero, "{asm}");
+        assert!(asm.find("leaq\t65536(%r12), %rbp").unwrap() < zero, "{asm}");
     }
 
     #[test]
-    fn signed_multiply_immediates_are_gated_and_wrap_mod_256() {
+    fn signed_multiply_immediates_wrap_mod_256() {
         let moves = vec![(1, 128), (2, 249), (3, 255)];
         let extra = vec![
             ir::Op::new(Kind::Set(3), 0),
             ir::Op::new(Kind::MulAdd(moves.clone()), 0),
         ];
 
-        let bulk = asm_ops(&bulk_ops(extra.clone()), &Config::default());
-        assert!(bulk.contains("imull\t$-128, %ecx, %eax"), "{bulk}");
-        assert!(bulk.contains("imull\t$-7, %ecx, %eax"), "{bulk}");
-        assert!(bulk.contains("subb\t%cl, "), "{bulk}");
-        assert!(!bulk.contains("imull\t$128"), "{bulk}");
-        assert!(!bulk.contains("imull\t$249"), "{bulk}");
-
-        let small = asm_ops(&extra, &Config::default());
-        assert!(small.contains("imull\t$128, %ecx, %eax"), "{small}");
-        assert!(small.contains("imull\t$249, %ecx, %eax"), "{small}");
-        assert!(small.contains("imull\t$255, %ecx, %eax"), "{small}");
-        assert!(!small.contains("subb\t%cl, "), "{small}");
+        for asm in [
+            asm_ops(&bulk_ops(extra.clone()), &Config::default()),
+            asm_ops(&extra, &Config::default()),
+        ] {
+            assert!(asm.contains("imull\t$-128, %ecx, %eax"), "{asm}");
+            assert!(asm.contains("imull\t$-7, %ecx, %eax"), "{asm}");
+            assert!(asm.contains("subb\t%cl, "), "{asm}");
+            assert!(!asm.contains("imull\t$128"), "{asm}");
+            assert!(!asm.contains("imull\t$249"), "{asm}");
+            assert!(!asm.contains("imull\t$255"), "{asm}");
+        }
 
         // Sign-extending the immediate changes the product by a multiple of
         // 256, so the low byte -- the only one `addb` observes -- is identical.
@@ -2616,5 +2951,68 @@ mod tests {
                 assert_eq!(signed, unsigned, "factor {factor}, value {value}");
             }
         }
+    }
+
+    #[test]
+    fn binary_tables_use_a_compact_bitmap() {
+        let table: Vec<u8> = (0..256).map(|i| u8::from(i % 3 == 0)).collect();
+        let ops = vec![ir::Op::new(Kind::TableAdd(vec![(1, table)]), 0)];
+        let asm = asm_ops(&ops, &Config::default());
+        assert!(asm.contains("btl\t%ecx, .Lconst_0(%rip)"), "{asm}");
+        assert!(asm.contains("setc\t%al"), "{asm}");
+        let start = asm.find(".Lconst_0:\n").unwrap();
+        let bytes: usize = asm[start..]
+            .lines()
+            .skip(1)
+            .take_while(|line| line.starts_with("\t.byte"))
+            .map(|line| line.split(',').count())
+            .sum();
+        assert_eq!(bytes, 32, "{asm}");
+
+        let negated: Vec<u8> = (0..256).map(|i| if i == 7 { 255 } else { 0 }).collect();
+        let ops = vec![ir::Op::new(
+            Kind::TableAdd(vec![(1, negated.clone()), (2, negated)]),
+            0,
+        )];
+        let asm = asm_ops(&ops, &Config::default());
+        assert!(asm.contains("sbbl\t%eax, %eax"), "{asm}");
+        assert!(!asm.contains("setc"), "{asm}");
+    }
+
+    #[test]
+    fn loops_that_clear_their_control_compile_once() {
+        let ops = vec![ir::Op::new(
+            Kind::Loop(vec![ir::Op::new(Kind::Clear, 0)]),
+            0,
+        )];
+        let asm = asm_ops(&ops, &Config::default());
+        assert_eq!(asm.matches("cmpb\t$0,").count(), 1, "{asm}");
+        assert!(!asm.contains("jne"), "{asm}");
+
+        // A pointer-preserving nested loop leaves its control cell zero too.
+        let nested = vec![ir::Op::new(
+            Kind::Loop(vec![ir::Op::new(
+                Kind::Loop(vec![ir::Op::new(Kind::Clear, 0)]),
+                0,
+            )]),
+            0,
+        )];
+        let asm = asm_ops(&nested, &Config::default());
+        assert!(!asm.contains("jne"), "{asm}");
+    }
+
+    #[test]
+    fn adjacent_zero_stores_merge_across_folded_moves() {
+        let mut ops = alias_mul_add(vec![(1, 1)]);
+        ops.push(ir::Op::new(Kind::Clear, 0));
+        ops.push(ir::Op::new(Kind::Move(1), 0));
+        ops.push(ir::Op::new(Kind::Clear, 0));
+        ops.push(ir::Op::new(Kind::Move(1), 0));
+        ops.push(ir::Op::new(Kind::Clear, 0));
+        ops.push(ir::Op::new(Kind::Move(1), 0));
+        ops.push(ir::Op::new(Kind::Set(0), 0));
+        let asm = asm_ops(&ops, &Config::default());
+        assert!(asm.contains("movl\t$0, (%rbx,%rbp)"), "{asm}");
+        assert!(!asm.contains("movw\t$0,"), "{asm}");
     }
 }
