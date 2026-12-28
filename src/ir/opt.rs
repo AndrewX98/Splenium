@@ -9,7 +9,7 @@
 //! offset of the earlier one, so the `-g` code pointer points at the first
 //! command that contributed to it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::fold::Fold;
 use super::{Kind, Op};
@@ -60,7 +60,16 @@ pub fn passes(level: OptLevel) -> PassManager {
         // straight-line code it emits.
         OptLevel::O1 | OptLevel::O2 => PassManager::new(vec![
             Box::new(Peephole),
+            // Drop writes that a later overwrite in the same straight-line
+            // block makes unobservable, then collapse flat loops whose effect
+            // is a constant step on the control cell plus idempotent writes.
+            Box::new(DeadStore),
+            Box::new(Peephole),
+            Box::new(LoopCompact),
+            Box::new(BlockCompact),
+            Box::new(Peephole),
             Box::new(ConstTrip),
+            Box::new(BlockCompact),
             Box::new(Peephole),
             Box::new(Fold::default()),
             // After folding: a program Fold can prove constant should still
@@ -335,6 +344,653 @@ fn summarize_nest(body: &[Op], cfg: &Config, budget: &mut u64) -> Option<Vec<(u1
     Some(out)
 }
 
+/// Drop writes that a later overwrite in the same straight-line block kills.
+///
+/// The pass walks each block of non-control operations backwards with a set of
+/// cells whose current value is already known to be overwritten before any
+/// read. An `Add`, `Set`, `Clear` or individual `MulAdd` target on such a cell
+/// has no observable effect and is removed. Moves are kept: they determine the
+/// pointer position seen by later code even when the write they reached is
+/// gone.
+///
+/// Only pure straight-line spans between barriers (loops, scans, I/O, guarded
+/// clears, table lookups) are analyzed. That keeps the rewrite local and sound
+/// without a full liveness model across control flow.
+pub struct DeadStore;
+
+impl Pass for DeadStore {
+    fn name(&self) -> &'static str {
+        "dead-store"
+    }
+
+    fn run(&self, program: Vec<Op>, cfg: &Config) -> Vec<Op> {
+        // The tracer shows the tape after every operation; removing a write it
+        // could observe would change the debug view.
+        if cfg.trace.is_some() {
+            return program;
+        }
+        let tape = cfg.semantics.tape_cells as usize;
+        dead_store(program, tape)
+    }
+}
+
+fn dead_store(ops: Vec<Op>, tape: usize) -> Vec<Op> {
+    let mask = tape - 1;
+    let mut result: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut block: Vec<Op> = Vec::new();
+
+    for op in ops {
+        let src = op.src;
+        let op = match op.kind {
+            Kind::Loop(body) => Op::new(Kind::Loop(dead_store(body, tape)), src),
+            other => Op::new(other, src),
+        };
+        if is_dse_barrier(&op.kind) {
+            let finished = std::mem::take(&mut block);
+            result.extend(dead_store_block(finished, mask));
+            result.push(op);
+        } else {
+            block.push(op);
+        }
+    }
+    result.extend(dead_store_block(block, mask));
+    result
+}
+
+fn is_dse_barrier(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Loop(_)
+            | Kind::Scan { .. }
+            | Kind::Out
+            | Kind::OutConst(_)
+            | Kind::In
+            | Kind::GuardedClear(_)
+            | Kind::TableAdd(_)
+    )
+}
+
+fn dead_store_block(ops: Vec<Op>, mask: usize) -> Vec<Op> {
+    if ops.is_empty() {
+        return ops;
+    }
+
+    // Pointer offset of each operation, relative to the start of this block.
+    let mut offsets = Vec::with_capacity(ops.len());
+    let mut cur = 0usize;
+    for op in &ops {
+        offsets.push(cur);
+        if let Kind::Move(delta) = &op.kind {
+            cur = (cur + usize::from(*delta)) & mask;
+        }
+    }
+
+    let mut overwritten: HashSet<usize> = HashSet::new();
+    let mut keep = vec![true; ops.len()];
+    let mut replacements: Vec<Option<Kind>> = vec![None; ops.len()];
+
+    for index in (0..ops.len()).rev() {
+        let here = offsets[index];
+        match &ops[index].kind {
+            Kind::Move(_) => {}
+            Kind::Add(_) => {
+                if overwritten.contains(&here) {
+                    keep[index] = false;
+                } else {
+                    // The add reads its previous value, so earlier writes are
+                    // live.
+                    overwritten.remove(&here);
+                }
+            }
+            Kind::Clear | Kind::Set(_) => {
+                if overwritten.contains(&here) {
+                    keep[index] = false;
+                } else {
+                    // A pure store discards the previous value.
+                    overwritten.insert(here);
+                }
+            }
+            Kind::MulAdd(targets) => {
+                // Aggregate duplicate targets exactly as the peephole does;
+                // a target on the control cell itself is overwritten by the
+                // trailing clear of the control and is always dead.
+                let mut aggregated: BTreeMap<usize, u8> = BTreeMap::new();
+                for (offset, factor) in targets {
+                    let cell = (here + usize::from(*offset)) & mask;
+                    if cell == here {
+                        continue;
+                    }
+                    let entry = aggregated.entry(cell).or_insert(0);
+                    *entry = entry.wrapping_add(*factor);
+                }
+
+                let mut kept: Vec<(u16, u8)> = Vec::new();
+                for (cell, factor) in aggregated {
+                    if factor == 0 || overwritten.contains(&cell) {
+                        continue;
+                    }
+                    // The target add reads the old value, so that value is
+                    // live.
+                    overwritten.remove(&cell);
+                    let offset = cell.wrapping_sub(here) & mask;
+                    kept.push((offset as u16, factor));
+                }
+
+                if kept.is_empty() {
+                    // With every target dead, only the control clear remains.
+                    if overwritten.contains(&here) {
+                        keep[index] = false;
+                    } else {
+                        overwritten.insert(here);
+                        replacements[index] = Some(Kind::Clear);
+                    }
+                } else {
+                    // The targets read the control byte, so its old value is
+                    // live.
+                    overwritten.remove(&here);
+                    replacements[index] = Some(Kind::MulAdd(kept));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(ops.len());
+    for (index, op) in ops.into_iter().enumerate() {
+        if !keep[index] {
+            continue;
+        }
+        match replacements[index].take() {
+            Some(kind) => out.push(Op::new(kind, op.src)),
+            None => out.push(op),
+        }
+    }
+    out
+}
+
+/// Compact straight-line blocks of pure cell writes and pointer moves.
+///
+/// Within such a block (between loops, scans, I/O, multiply-adds and guarded
+/// clears), writes to different cells commute. The pass folds all writes to a
+/// cell into one final effect, then visits the surviving cells in the order
+/// that needs the fewest pointer moves from the block's entry offset to its
+/// final pointer offset. On programs whose pointer moves are not folded into
+/// displacements by code generation, that removes both redundant stores and
+/// back-and-forth pointer traffic.
+pub struct BlockCompact;
+
+impl Pass for BlockCompact {
+    fn name(&self) -> &'static str {
+        "block-compact"
+    }
+
+    fn run(&self, program: Vec<Op>, cfg: &Config) -> Vec<Op> {
+        if cfg.trace.is_some() {
+            return program;
+        }
+        let tape = cfg.semantics.tape_cells as usize;
+        compact_blocks(program, tape)
+    }
+}
+
+fn is_block_barrier(kind: &Kind) -> bool {
+    !matches!(
+        kind,
+        Kind::Add(_) | Kind::Move(_) | Kind::Set(_) | Kind::Clear
+    )
+}
+
+fn compact_blocks(ops: Vec<Op>, tape: usize) -> Vec<Op> {
+    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut block: Vec<Op> = Vec::new();
+    for op in ops {
+        let src = op.src;
+        let op = match op.kind {
+            Kind::Loop(body) => Op::new(Kind::Loop(compact_blocks(body, tape)), src),
+            other => Op::new(other, src),
+        };
+        if is_block_barrier(&op.kind) {
+            let finished = std::mem::take(&mut block);
+            out.extend(compact_block(finished, tape));
+            out.push(op);
+        } else {
+            block.push(op);
+        }
+    }
+    out.extend(compact_block(block, tape));
+    out
+}
+
+#[derive(Clone, Copy)]
+enum CellEffect {
+    Add(u8),
+    Const(u8),
+}
+
+fn compact_block(ops: Vec<Op>, tape: usize) -> Vec<Op> {
+    if ops.len() <= 1 {
+        return ops;
+    }
+    let default_src = ops[0].src;
+    let mut cur = 0usize;
+    let mut effects: BTreeMap<usize, (CellEffect, u32)> = BTreeMap::new();
+    for op in &ops {
+        match &op.kind {
+            Kind::Move(delta) => {
+                cur = (cur + usize::from(*delta)) % tape;
+            }
+            Kind::Add(delta) => {
+                let entry = effects.entry(cur).or_insert((CellEffect::Add(0), op.src));
+                match &mut entry.0 {
+                    CellEffect::Add(total) => *total = total.wrapping_add(*delta),
+                    CellEffect::Const(value) => *value = value.wrapping_add(*delta),
+                }
+            }
+            Kind::Clear => {
+                effects.insert(cur, (CellEffect::Const(0), op.src));
+            }
+            Kind::Set(value) => {
+                effects.insert(cur, (CellEffect::Const(*value), op.src));
+            }
+            _ => unreachable!("barrier leaked into compact_block"),
+        }
+    }
+    let end = cur;
+
+    let mut items: Vec<(usize, Kind, u32)> = Vec::with_capacity(effects.len());
+    for (offset, (effect, src)) in effects {
+        let kind = match effect {
+            CellEffect::Add(0) => continue,
+            CellEffect::Add(delta) => Kind::Add(delta),
+            CellEffect::Const(0) => Kind::Clear,
+            CellEffect::Const(value) => Kind::Set(value),
+        };
+        items.push((offset, kind, src));
+    }
+    items.sort_by_key(|(offset, _, _)| *offset);
+
+    // Pick the visit order that minimizes pointer updates (then travel
+    // distance). Points live on a circle, so try both directions and every
+    // rotation around the sorted ring; for very large blocks keep it linear.
+    let count = items.len();
+    let mut best: Vec<usize> = (0..count).collect();
+    if count > 1 {
+        let mut candidates: Vec<Vec<usize>> = Vec::new();
+        let mut ascending: Vec<usize> = (0..count).collect();
+        ascending.sort_by_key(|&index| circular_key(items[index].0, tape));
+        let descending: Vec<usize> = ascending.iter().rev().copied().collect();
+        candidates.push(ascending.clone());
+        candidates.push(descending.clone());
+        if count <= 32 {
+            for rotation in 1..count {
+                let mut order = Vec::with_capacity(count);
+                order.extend_from_slice(&ascending[rotation..]);
+                order.extend_from_slice(&ascending[..rotation]);
+                candidates.push(order);
+                let mut order = Vec::with_capacity(count);
+                order.extend_from_slice(&descending[rotation..]);
+                order.extend_from_slice(&descending[..rotation]);
+                candidates.push(order);
+            }
+        }
+        let mut best_cost = route_cost(&items, &best, end, tape);
+        for candidate in candidates {
+            let cost = route_cost(&items, &candidate, end, tape);
+            if cost < best_cost {
+                best_cost = cost;
+                best = candidate;
+            }
+        }
+    }
+
+    let mut out: Vec<Op> = Vec::with_capacity(count * 2 + 2);
+    let mut here = 0usize;
+    for index in best {
+        let (offset, ref kind, src) = items[index];
+        push_move(&mut out, &mut here, offset, src, tape);
+        out.push(Op::new(kind.clone(), src));
+    }
+    push_move(&mut out, &mut here, end, default_src, tape);
+    out
+}
+
+fn circular_key(offset: usize, tape: usize) -> i64 {
+    let offset = offset as i64;
+    let tape = tape as i64;
+    if offset * 2 <= tape {
+        offset
+    } else {
+        offset - tape
+    }
+}
+
+fn route_cost(
+    items: &[(usize, Kind, u32)],
+    order: &[usize],
+    end: usize,
+    tape: usize,
+) -> (u32, u64) {
+    let mut here = 0usize;
+    let mut moves = 0u32;
+    let mut travel = 0u64;
+    for &index in order {
+        let offset = items[index].0;
+        if let Some(delta) = signed_delta(here, offset, tape) {
+            moves += 1;
+            travel += delta.unsigned_abs();
+            here = offset;
+        }
+    }
+    if let Some(delta) = signed_delta(here, end, tape) {
+        moves += 1;
+        travel += delta.unsigned_abs();
+    }
+    (moves, travel)
+}
+
+fn signed_delta(from: usize, to: usize, tape: usize) -> Option<i64> {
+    let difference = (to as i64 - from as i64).rem_euclid(tape as i64);
+    if difference == 0 {
+        return None;
+    }
+    if difference * 2 > tape as i64 {
+        Some(difference - tape as i64)
+    } else {
+        Some(difference)
+    }
+}
+
+fn push_move(out: &mut Vec<Op>, here: &mut usize, to: usize, src: u32, tape: usize) {
+    if let Some(delta) = signed_delta(*here, to, tape) {
+        out.push(Op::new(Kind::Move(delta.rem_euclid(65_536) as u16), src));
+        *here = to;
+    }
+}
+
+/// Collapse flat loops into their closed form.
+///
+/// Lowering already folds the simplest shapes: a pointer-neutral body of
+/// `Add`/`Move` becomes a `MulAdd`, and a body that only clears idempotent
+/// cells becomes `GuardedClear`. This pass re-runs that analysis on IR after
+/// dead-store elimination and after nested loops have themselves collapsed, so
+/// mixed bodies (constant step on the control cell plus adds and/or constant
+/// writes on other cells) are summarized too.
+///
+/// The closed form needs one guard because constant writes only happen when
+/// the loop runs at all. For an odd control step, a `MulAdd` encodes the
+/// linear part (`target += c * factor`, control becomes zero). Constant writes
+/// are then placed inside a `Loop` whose body zeroes the control cell: that
+/// loop executes once if the entry control was non-zero and skips otherwise.
+/// Pure clears use `GuardedClear` instead. A body that ends by clearing the
+/// control cell likewise runs at most once and is canonicalized the same way.
+pub struct LoopCompact;
+
+impl Pass for LoopCompact {
+    fn name(&self) -> &'static str {
+        "loop-compact"
+    }
+
+    fn run(&self, program: Vec<Op>, cfg: &Config) -> Vec<Op> {
+        // Summaries and scans remove per-iteration trace points.
+        if cfg.trace.is_some() {
+            return program;
+        }
+        let tape = cfg.semantics.tape_cells as usize;
+        loop_compact(program, tape)
+    }
+}
+
+fn loop_compact(ops: Vec<Op>, tape: usize) -> Vec<Op> {
+    ops.into_iter()
+        .map(|op| {
+            let src = op.src;
+            match op.kind {
+                Kind::Loop(body) => {
+                    let body = loop_compact(body, tape);
+                    Op::new(compact_loop(body, src, tape), src)
+                }
+                other => Op::new(other, src),
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopEffect {
+    /// Net addition to the cell per iteration (mod 256).
+    Add(u8),
+    /// Final constant the cell is set to on any iteration.
+    Const(u8),
+}
+
+fn compact_loop(body: Vec<Op>, src: u32, tape: usize) -> Kind {
+    if let Some(kind) = summarize_flat_loop(&body, src, tape) {
+        return kind;
+    }
+    Kind::Loop(body)
+}
+
+fn summarize_flat_loop(body: &[Op], src: u32, tape: usize) -> Option<Kind> {
+    let mut cur = 0usize;
+    let mut effects: BTreeMap<usize, LoopEffect> = BTreeMap::new();
+
+    for op in body {
+        match &op.kind {
+            Kind::Add(delta) => {
+                let entry = effects.entry(cur).or_insert(LoopEffect::Add(0));
+                match entry {
+                    LoopEffect::Add(total) => *total = total.wrapping_add(*delta),
+                    LoopEffect::Const(value) => *value = value.wrapping_add(*delta),
+                }
+            }
+            Kind::Clear => {
+                effects.insert(cur, LoopEffect::Const(0));
+            }
+            Kind::Set(value) => {
+                effects.insert(cur, LoopEffect::Const(*value));
+            }
+            Kind::Move(delta) => {
+                cur = (cur + usize::from(*delta)) % tape;
+            }
+            // Not flat: a nested loop, multiply-add, I/O or scan changes the
+            // analysis completely.
+            _ => return None,
+        }
+    }
+    if cur != 0 {
+        return None;
+    }
+
+    let control = effects.remove(&0);
+    let others: Vec<(usize, LoopEffect)> = effects.into_iter().collect();
+
+    match control {
+        Some(LoopEffect::Add(step)) => {
+            if step == 0 || step.is_multiple_of(2) {
+                // An even or zero step can fail to terminate for some entry
+                // values; leave the loop as it is.
+                return None;
+            }
+            let inverse = modular_inverse(i64::from(step), 256)? as u8;
+            // t = -c * step^-1 (mod 256), so each per-iteration delta scales by
+            // `-step^-1`.
+            let factor = inverse.wrapping_neg();
+            let mut targets: Vec<(u16, u8)> = Vec::new();
+            let mut constants: Vec<(usize, u8)> = Vec::new();
+            for (offset, effect) in others {
+                match effect {
+                    LoopEffect::Add(delta) => {
+                        let scaled = delta.wrapping_mul(factor);
+                        if scaled != 0 {
+                            targets.push((offset as u16, scaled));
+                        }
+                    }
+                    LoopEffect::Const(value) => constants.push((offset, value)),
+                }
+            }
+
+            if constants.is_empty() {
+                if targets.is_empty() {
+                    return Some(Kind::Clear);
+                }
+                if kind_cost(&Kind::MulAdd(targets.clone())) <= body.len() {
+                    return Some(Kind::MulAdd(targets));
+                }
+                return None;
+            }
+
+            // Pure clears are exactly `GuardedClear`.
+            if targets.is_empty() && constants.iter().all(|(_, value)| *value == 0) {
+                let mut offsets: Vec<u16> =
+                    constants.iter().map(|(offset, _)| *offset as u16).collect();
+                offsets.sort_unstable();
+                offsets.dedup();
+                let kind = Kind::GuardedClear(offsets);
+                if kind_cost(&kind) <= body.len() {
+                    return Some(kind);
+                }
+                return None;
+            }
+
+            // Mixed effects: one guarded iteration performs the whole summary.
+            let mut once: Vec<Op> = Vec::with_capacity(constants.len() + 4);
+            if targets.is_empty() {
+                once.push(Op::new(Kind::Clear, src));
+            } else {
+                once.push(Op::new(Kind::MulAdd(targets), src));
+            }
+            let items: Vec<(usize, Kind)> = constants
+                .into_iter()
+                .map(|(offset, value)| {
+                    let kind = if value == 0 {
+                        Kind::Clear
+                    } else {
+                        Kind::Set(value)
+                    };
+                    (offset, kind)
+                })
+                .collect();
+            let end = emit_items(&mut once, items, src, tape, 0);
+            if end != 0 {
+                once.push(Op::new(Kind::Move(((tape - end) % tape) as u16), src));
+            }
+            if seq_cost(&once) < body.len() {
+                Some(Kind::Loop(once))
+            } else {
+                None
+            }
+        }
+        Some(LoopEffect::Const(0)) => {
+            // The body clears its control cell, so the loop runs at most once.
+            let mut constants: Vec<(usize, u8)> = Vec::new();
+            let mut all_clears = true;
+            let mut has_add = false;
+            for (offset, effect) in &others {
+                match effect {
+                    LoopEffect::Add(delta) => {
+                        if *delta != 0 {
+                            all_clears = false;
+                            has_add = true;
+                        }
+                    }
+                    LoopEffect::Const(value) => {
+                        if *value != 0 {
+                            all_clears = false;
+                        }
+                        constants.push((*offset, *value));
+                    }
+                }
+            }
+            if all_clears && !has_add {
+                if constants.is_empty() {
+                    return Some(Kind::Clear);
+                }
+                let mut offsets: Vec<u16> =
+                    constants.iter().map(|(offset, _)| *offset as u16).collect();
+                offsets.sort_unstable();
+                offsets.dedup();
+                let kind = Kind::GuardedClear(offsets);
+                if kind_cost(&kind) <= body.len() {
+                    return Some(kind);
+                }
+                return None;
+            }
+
+            let mut once: Vec<Op> = Vec::with_capacity(others.len() + 4);
+            once.push(Op::new(Kind::Clear, src));
+            let mut items: Vec<(usize, Kind)> = Vec::new();
+            for (offset, effect) in others {
+                match effect {
+                    LoopEffect::Add(delta) if delta != 0 => {
+                        items.push((offset, Kind::Add(delta)));
+                    }
+                    LoopEffect::Const(value) => {
+                        items.push((
+                            offset,
+                            if value == 0 {
+                                Kind::Clear
+                            } else {
+                                Kind::Set(value)
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let end = emit_items(&mut once, items, src, tape, 0);
+            if end != 0 {
+                once.push(Op::new(Kind::Move(((tape - end) % tape) as u16), src));
+            }
+            if seq_cost(&once) < body.len() {
+                Some(Kind::Loop(once))
+            } else {
+                None
+            }
+        }
+        // A non-zero constant on the control cell never reaches zero once
+        // entered; a body that leaves the control unchanged never terminates.
+        Some(LoopEffect::Const(_)) | None => None,
+    }
+}
+
+/// Emit `items` (sorted by offset) starting at pointer position `here` and
+/// return the pointer position after the last write. Leaves the pointer at the
+/// last item's offset; the caller decides whether to move back.
+fn emit_items(
+    out: &mut Vec<Op>,
+    items: Vec<(usize, Kind)>,
+    src: u32,
+    tape: usize,
+    mut here: usize,
+) -> usize {
+    for (offset, kind) in items {
+        if offset != here {
+            let step = (offset + tape - here) % tape;
+            if step != 0 {
+                out.push(Op::new(Kind::Move(step as u16), src));
+            }
+            here = offset;
+        }
+        out.push(Op::new(kind, src));
+    }
+    here
+}
+
+/// Rough instruction/byte cost of one operation, used only to avoid replacing
+/// a short loop body with a larger summary.
+fn kind_cost(kind: &Kind) -> usize {
+    match kind {
+        Kind::MulAdd(targets) => 1 + 2 * targets.len(),
+        Kind::GuardedClear(offsets) => 2 + offsets.len(),
+        Kind::Set(_) | Kind::Clear | Kind::Add(_) | Kind::Move(_) => 1,
+        _ => 2,
+    }
+}
+
+fn seq_cost(ops: &[Op]) -> usize {
+    ops.iter().map(|op| kind_cost(&op.kind)).sum()
+}
+
 /// Local simplifications across an already-folded operation stream.
 pub struct Peephole;
 
@@ -343,18 +999,47 @@ impl Pass for Peephole {
         "peephole"
     }
 
-    fn run(&self, program: Vec<Op>, _cfg: &Config) -> Vec<Op> {
-        peephole(program)
+    fn run(&self, program: Vec<Op>, cfg: &Config) -> Vec<Op> {
+        peephole_tape(program, cfg.semantics.tape_cells as usize)
     }
 }
 
+#[cfg(test)]
 fn peephole(ops: Vec<Op>) -> Vec<Op> {
+    peephole_tape(ops, 65_536)
+}
+
+fn peephole_tape(ops: Vec<Op>, tape: usize) -> Vec<Op> {
     let mut out: Vec<Op> = Vec::with_capacity(ops.len());
 
     for op in ops {
         let src = op.src;
 
         match op.kind {
+            Kind::Move(delta) => {
+                let delta = usize::from(delta) % tape;
+                if delta == 0 {
+                    continue;
+                }
+                if let Some(Op {
+                    kind: Kind::Move(previous),
+                    ..
+                }) = out.last()
+                {
+                    let total = (usize::from(*previous) + delta) % tape;
+                    if total == 0 {
+                        out.pop();
+                    } else if let Some(Op {
+                        kind: Kind::Move(value),
+                        ..
+                    }) = out.last_mut()
+                    {
+                        *value = total as u16;
+                    }
+                } else {
+                    out.push(Op::new(Kind::Move(delta as u16), src));
+                }
+            }
             Kind::Set(value) => {
                 drop_dead_tail(&mut out);
                 out.push(Op::new(Kind::Set(value), src));
@@ -447,7 +1132,7 @@ fn peephole(ops: Vec<Op>) -> Vec<Op> {
                     out.push(Op::new(Kind::OutConst(bytes), src));
                 }
             }
-            Kind::Loop(body) => out.push(Op::new(Kind::Loop(peephole(body)), src)),
+            Kind::Loop(body) => out.push(Op::new(Kind::Loop(peephole_tape(body, tape)), src)),
             Kind::TableAdd(tables) => {
                 // Produced after this pass runs, but treat it conservatively if
                 // the order ever changes: it reads the control and writes every
@@ -1448,11 +2133,35 @@ mod tests {
         assert_eq!(passes(OptLevel::O0).names().count(), 0);
         assert_eq!(
             passes(OptLevel::O1).names().collect::<Vec<_>>(),
-            ["peephole", "const-trip", "peephole", "fold", "nest-summary"]
+            [
+                "peephole",
+                "dead-store",
+                "peephole",
+                "loop-compact",
+                "block-compact",
+                "peephole",
+                "const-trip",
+                "block-compact",
+                "peephole",
+                "fold",
+                "nest-summary",
+            ]
         );
         assert_eq!(
             passes(OptLevel::O2).names().collect::<Vec<_>>(),
-            ["peephole", "const-trip", "peephole", "fold", "nest-summary"]
+            [
+                "peephole",
+                "dead-store",
+                "peephole",
+                "loop-compact",
+                "block-compact",
+                "peephole",
+                "const-trip",
+                "block-compact",
+                "peephole",
+                "fold",
+                "nest-summary",
+            ]
         );
     }
 
@@ -1468,6 +2177,140 @@ mod tests {
         assert_eq!(
             kinds(&manager.run(program, &Config::default())),
             vec![Kind::Set(3)]
+        );
+    }
+
+    #[test]
+    fn dead_store_drops_an_overwritten_mul_add_target() {
+        let program = vec![
+            op(Kind::Move(1)),
+            op(Kind::MulAdd(vec![(1, 1)])),
+            op(Kind::Move(1)),
+            op(Kind::Clear),
+        ];
+        let before = {
+            let mut cells = vec![0u8; 16];
+            cells[1] = 7;
+            cells[2] = 3;
+            let mut ptr = 4;
+            execute(&program, &mut cells, &mut ptr);
+            (cells, ptr)
+        };
+        let rewritten = DeadStore.run(program, &Config::default());
+        assert_eq!(
+            kinds(&rewritten),
+            vec![Kind::Move(1), Kind::Clear, Kind::Move(1), Kind::Clear]
+        );
+        let mut cells = vec![0u8; 16];
+        cells[1] = 7;
+        cells[2] = 3;
+        let mut ptr = 4;
+        execute(&rewritten, &mut cells, &mut ptr);
+        assert_eq!((cells, ptr), before);
+    }
+
+    #[test]
+    fn loop_compact_collapses_a_mixed_add_and_clear_loop() {
+        let body = vec![
+            op(Kind::Move(65535)),
+            op(Kind::Add(3)),
+            op(Kind::Move(1)),
+            op(Kind::Add(255)),
+            op(Kind::Move(5)),
+            op(Kind::Clear),
+            op(Kind::Move(1)),
+            op(Kind::Clear),
+            op(Kind::Move(65530)),
+        ];
+        let before = vec![op(Kind::Loop(body))];
+        let rewritten = LoopCompact.run(before.clone(), &Config::default());
+        assert_eq!(
+            kinds(&rewritten),
+            vec![Kind::Loop(vec![
+                op(Kind::MulAdd(vec![(65535, 3)])),
+                op(Kind::Move(5)),
+                op(Kind::Clear),
+                op(Kind::Move(1)),
+                op(Kind::Clear),
+                op(Kind::Move(65530)),
+            ])]
+        );
+        for control in [0u8, 1, 7, 128, 255] {
+            let mut left = vec![0u8; 32];
+            left[0] = control;
+            left[1] = 11;
+            left[5] = 9;
+            left[6] = 13;
+            let mut right = left.clone();
+            let mut lp = 0;
+            let mut rp = 0;
+            execute(&before, &mut left, &mut lp);
+            execute(&rewritten, &mut right, &mut rp);
+            assert_eq!((left, lp), (right, rp), "control {control}");
+        }
+    }
+
+    #[test]
+    fn loop_compact_keeps_a_non_terminating_even_step_loop() {
+        // 1 + t * -2 never reaches zero, so the loop must not be summarised.
+        let source = lowered_ops("+[>+<--]");
+        let rewritten = LoopCompact.run(source.clone(), &Config::default());
+        assert_eq!(kinds(&rewritten), kinds(&source));
+    }
+
+    #[test]
+    fn block_compact_preserves_effects_and_final_pointer() {
+        // Two separate writes to offset 1 fold into one, removing a detour.
+        let program = vec![
+            op(Kind::Move(1)),
+            op(Kind::Add(1)),
+            op(Kind::Move(1)),
+            op(Kind::Add(1)),
+            op(Kind::Move(65535)),
+            op(Kind::Add(1)),
+            op(Kind::Move(65535)),
+        ];
+        let mut before_cells = vec![0u8; 32];
+        before_cells[11] = 200;
+        before_cells[12] = 7;
+        let before_ptr = 10;
+        let mut left = before_cells.clone();
+        let mut lp = before_ptr;
+        execute(&program, &mut left, &mut lp);
+        let rewritten = BlockCompact.run(program, &Config::default());
+        assert!(kinds(&rewritten).len() < 7, "expected fewer ops");
+        let mut right = before_cells;
+        let mut rp = before_ptr;
+        execute(&rewritten, &mut right, &mut rp);
+        assert_eq!((left, lp), (right, rp));
+    }
+
+    #[test]
+    fn peephole_merges_adjacent_moves() {
+        let program = vec![op(Kind::Move(1)), op(Kind::Move(2))];
+        assert_eq!(kinds(&peephole(program)), vec![Kind::Move(3)]);
+        let wrapping = vec![op(Kind::Move(65535)), op(Kind::Move(1))];
+        assert!(peephole(wrapping).is_empty());
+    }
+
+    #[test]
+    fn tracing_disables_the_cleanup_passes() {
+        let cfg = Config {
+            trace: Some(crate::config::Trace::default()),
+            ..Config::default()
+        };
+        let program = vec![op(Kind::Move(1)), op(Kind::Move(2))];
+        assert_eq!(
+            kinds(&DeadStore.run(program.clone(), &cfg)),
+            kinds(&program)
+        );
+        assert_eq!(
+            kinds(&LoopCompact.run(program.clone(), &cfg)),
+            kinds(&program)
+        );
+        assert_eq!(
+            kinds(&BlockCompact.run(program.clone(), &cfg)),
+            kinds(&program)
         );
     }
 }
