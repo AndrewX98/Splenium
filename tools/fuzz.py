@@ -97,11 +97,11 @@ def lap_cases(tape_size):
     ]
 
 
-def random_program(rng, tape_size=DEFAULT_TAPE_SIZE):
+def random_program(rng, tape_size=DEFAULT_TAPE_SIZE, max_length=60):
     """A random, usually-terminating program."""
     out = []
     depth = 0
-    length = rng.randint(5, 60)
+    length = rng.randint(5, max_length)
     idioms = ["[->+<]", "[->>+<<]", "[-]", "[+]", "[-<+>]", "[->+>+<<]"]
     if tape_size <= 256:
         lap = ">" * tape_size
