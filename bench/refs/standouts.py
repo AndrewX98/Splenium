@@ -37,14 +37,21 @@ import json
 import os
 import platform
 import shutil
-import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+
+# Benchmark helper modules live next to this script, so they are importable both
+# when it runs as a script and when it is loaded by path.
+sys.path.insert(0, str(HERE))
+import benchmeta  # noqa: E402
+from benchstats import format_duration, geomean, is_tie, summarize  # noqa: E402
+from elfsize import size_report  # noqa: E402
 
 # Pinned so a rerun compares the same code. Bump deliberately.
 REFS = {
@@ -268,9 +275,6 @@ def run_conformance(ours: Path, awib: Path | None, tritium: Path | None, timeout
     engines = ["ours -O0", "ours -O1"]
     rows = []
     ok = True
-    selected = [case for case in BENCH_CASES if not only or case[0] in only]
-    _POSITION["total"] = len(selected)
-    benchmark_start = time.perf_counter()
 
     def compare(name: str, actual: bytes | None, expected: bytes) -> str:
         nonlocal ok
@@ -337,7 +341,7 @@ def run_conformance(ours: Path, awib: Path | None, tritium: Path | None, timeout
     print("| " + " | ".join(columns) + " |")
     print("|" + "|".join("---" for _ in columns) + "|")
     for row in rows:
-        print("| " + " | ".join(str(row.get(column, "—")) for column in columns) + " |")
+        print("| " + " | ".join(str(row.get(column, "-")) for column in columns) + " |")
     return ok
 
 
@@ -441,6 +445,9 @@ def run_torture(ours: Path, tritium: Path, root: Path, timeout: float) -> bool:
 
 # (name, reference repo or None for a local file, path, stdin, timeout)
 BENCH_CASES = [
+    # Empty program: the per-engine process-startup floor. The speed table
+    # exposes it so sub-millisecond rows can be read as code time, not ELF load.
+    ("startup", None, "bench/empty.bf", b"", 30),
     ("hello", None, "bench/hello.bf", b"", 30),
     ("sierpinski", "programs", "programs/sierpinski.bf", b"", 60),
     ("mandelbrot", "bfopt", "progs/mandelbrot.b", b"", 180),
@@ -450,29 +457,169 @@ BENCH_CASES = [
     ("long", "bfopt", "progs/long.b", b"", 120),
     ("loop", None, "bench/loop.bf", b"", 120),
     ("awib-0.4", "bfopt", "progs/awib-0.4.b", None, 300),
+    ("wc", None, "bench/cases/wc.bf", None, 60),
+    ("cat2", None, "bench/cases/cat2.bf", None, 60),
+    ("dbf2c", None, "bench/cases/dbf2c.bf", None, 120),
+    ("collatz", "tritium", "testing/Collatz.b", None, 120),
+    ("counter", "tritium", "testing/Counter.b", None, 120),
+    ("selfint", "tritium", "testing/SelfInt.b", None, 120),
+    ("prime8", "tritium", "testing/Prime8.b", None, 120),
+    ("life", "tritium", "testing/Life.b", None, 60),
+    ("beer", "tritium", "testing/Beer.b", None, 60),
+    ("golden", "tritium", "testing/Golden.b", None, 60),
+    ("numwarp", "tritium", "testing/numwarp.b", None, 60),
 ]
 
 
-def median_run(command: list[str], stdin: bytes, repeat: int, timeout: float) -> dict:
-    # The capture run doubles as the first timed sample, so `repeat=1` costs one
-    # execution instead of two. Later samples discard stdout.
-    samples = max(repeat, 1)
-    times = []
-    captured = b""
-    for index in range(samples):
+def sample_count(elapsed: float) -> int:
+    """Official sample budget: cheap runs get more samples, slow runs fewer.
+
+    Keeps total wall time bounded per measurement while still taking 20 samples
+    of the programs that cost almost nothing.
+    """
+    if elapsed > 10.0:
+        return 3
+    if elapsed > 5.0:
+        return 5
+    if elapsed > 2.0:
+        return 10
+    return 20
+
+
+def timed_compile(
+    command: list[str], repeats: int = 3, threshold: float = 2.0
+) -> tuple[subprocess.CompletedProcess, float, int]:
+    """Best-of-N compile time, stopping early once a compile is slow.
+
+    Compilation noise is one-sided (scheduling, page faults), so the minimum is
+    a better estimate than the mean. Running a 9-second `-O2` fold three times
+    would dominate the whole benchmark, so one run at or above ``threshold``
+    seconds is kept as-is.
+    """
+    result = subprocess.CompletedProcess(command, 1, b"", b"")
+    best = 0.0
+    samples = 0
+    for _ in range(max(1, repeats)):
         start = time.perf_counter()
-        result = run(command, stdin=stdin, timeout=timeout, capture=(index == 0))
+        result = run(command)
+        elapsed = time.perf_counter() - start
+        samples += 1
+        best = elapsed if samples == 1 else min(best, elapsed)
+        if result.returncode != 0 or elapsed >= threshold:
+            break
+    return result, best * 1000, samples
+
+
+def measure_plans(
+    row: dict,
+    plans: list[dict],
+    repeat: int | None,
+    reference_timeout: float | None,
+) -> bool:
+    """Measure every engine round-robin so drift is shared, not attributed.
+
+    Each plan is one engine's command. The pilot round captures output and sets
+    the adaptive sample budget; later rounds alternate engines. The return value
+    is False when a plan marked ``fatal`` (our own compiler) fails.
+    """
+    ok = True
+    for plan in plans:
+        plan["times"] = []
+        plan["captured"] = b""
+        plan["error"] = None
+        plan["budget"] = 0
+        plan["pilot_elapsed"] = None
+
+    def pilot(plan: dict) -> None:
+        start = time.perf_counter()
+        try:
+            result = run(
+                plan["command"],
+                stdin=plan["stdin"],
+                timeout=plan["limit"],
+                capture=True,
+            )
+        except subprocess.TimeoutExpired:
+            plan["error"] = f"timeout >{plan['limit']:g}s"
+            return
         elapsed = time.perf_counter() - start
         if result.returncode != 0:
-            return {"error": f"exit {result.returncode}"}
-        if index == 0:
-            captured = result.stdout
-        times.append(elapsed)
-    return {
-        "ms": statistics.median(times) * 1000,
-        "sha256": hashlib.sha256(captured).hexdigest(),
-        "bytes": len(captured),
-    }
+            plan["error"] = f"exit {result.returncode}"
+            return
+        plan["times"].append(elapsed)
+        plan["captured"] = result.stdout
+        plan["pilot_elapsed"] = elapsed
+        plan["budget"] = sample_count(elapsed) if repeat is None else max(repeat, 1)
+
+    # Our compiler first: its pilot sets the reference cap before any reference
+    # starts, so a hanging reference is capped on its very first execution.
+    for plan in plans:
+        if not plan.get("ref"):
+            pilot(plan)
+
+    anchor = next(
+        (plan["pilot_elapsed"] for plan in plans if plan["key"] == "ours"), None
+    )
+    if anchor is not None:
+        cap = max(reference_timeout or 0.0, anchor * 3.0)
+        for plan in plans:
+            if plan.get("ref"):
+                plan["limit"] = min(plan.get("limit_base", plan["limit"]), cap)
+
+    for plan in plans:
+        if plan.get("ref"):
+            pilot(plan)
+
+    rounds = 1
+    while True:
+        active = [
+            plan
+            for plan in plans
+            if plan["error"] is None and len(plan["times"]) < plan["budget"]
+        ]
+        if not active:
+            break
+        rounds += 1
+        for plan in active:
+            start = time.perf_counter()
+            try:
+                result = run(
+                    plan["command"],
+                    stdin=plan["stdin"],
+                    timeout=plan["limit"],
+                    capture=False,
+                )
+            except subprocess.TimeoutExpired:
+                plan["error"] = f"timeout >{plan['limit']:g}s"
+                continue
+            elapsed = time.perf_counter() - start
+            if result.returncode != 0:
+                plan["error"] = f"exit {result.returncode}"
+                continue
+            plan["times"].append(elapsed)
+
+    for plan in plans:
+        key = plan["key"]
+        # File/code size is a property of the artifact, not of its output, so
+        # record it even when the reference crashed or timed out. The ! marker
+        # still says the run did not validate.
+        path = plan.get("path")
+        if path is not None and path.is_file():
+            if plan.get("size_key"):
+                row[plan["size_key"]] = path.stat().st_size
+            record_code(row, plan.get("code_key", key), path)
+        if plan["error"] is not None:
+            row[key] = plan["error"]
+            if plan.get("check_key"):
+                row[plan["check_key"]] = "MISMATCH"
+            if plan.get("fatal"):
+                ok = False
+            continue
+        summary = summarize(plan["times"])
+        row[key] = summary["median_ms"]
+        row[plan["hash_key"]] = hashlib.sha256(plan["captured"]).hexdigest()
+        record_summary(row, key, summary)
+    return ok
 
 
 def cached(path: Path, deps: list[Path]) -> bool:
@@ -520,6 +667,70 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def record_summary(row: dict, key: str, measured: dict) -> None:
+    """Attach the dispersion fields for one measurement to the row."""
+    for field in (
+        "median_ms",
+        "mean_ms",
+        "p10_ms",
+        "p90_ms",
+        "min_ms",
+        "max_ms",
+        "samples",
+    ):
+        row[f"{key} {field}"] = measured.get(field)
+    if "times_ms" in measured:
+        row[f"{key} times_ms"] = measured["times_ms"]
+
+
+def record_code(row: dict, key: str, path: Path) -> None:
+    """Attach file size and executable-segment size for one artifact."""
+    report = size_report(path)
+    row[f"{key} code"] = report["code"]
+    row[f"{key} dynamic"] = report["dynamic"]
+
+
+def backfill_artifact_sizes(row: dict, name: str, work: Path) -> None:
+    """Fill size/code fields on a cached row from the built artifacts.
+
+    A row cached before the size table existed has timings but no file/code
+    fields. The binaries are still on disk, and artifact size does not change
+    when a cached row is reused, so this avoids re-running the case just to
+    populate the size table.
+    """
+    artifacts = {
+        "ours": (work / f"{name}-O1.ours", "ours size"),
+        "ours -O2": (work / f"{name}-O2.ours", "ours -O2 size"),
+        "bf-llvm": (work / f"{name}.bfllvm", "bf-llvm size"),
+        "esotope + cc": (work / f"{name}.esotope", "esotope size"),
+        "awib + cc": (work / f"{name}.awib", "awib size"),
+    }
+    timing_keys = {
+        "bf-llvm": "bf-llvm",
+        "esotope + cc": "esotope + cc",
+        "awib + cc": "awib + cc",
+    }
+    for key, (path, size_key) in artifacts.items():
+        if not path.is_file():
+            continue
+        if key in timing_keys:
+            timing = row.get(timing_keys[key])
+            ran = isinstance(timing, (int, float)) and not isinstance(timing, bool)
+            ran = ran or (
+                isinstance(timing, str)
+                and (timing.startswith("exit ") or timing.startswith("timeout "))
+            )
+            if not ran:
+                continue
+        elif not isinstance(row.get(key), (int, float)):
+            continue
+        if size_key not in row:
+            row[size_key] = path.stat().st_size
+        code_key = {"awib + cc": "awib", "esotope + cc": "esotope"}.get(key, key)
+        if f"{code_key} code" not in row:
+            record_code(row, code_key, path)
+
+
 def machine_id() -> str:
     model = "unknown"
     try:
@@ -552,15 +763,150 @@ def row_has_compile_times(row: dict) -> bool:
     )
 
 
-_POSITION = {"index": 0, "total": 0}
+_PROGRESS = {
+    "index": 0,
+    "total": 0,
+    "case": "",
+    "step": "",
+    "detail": "",
+    "start": 0.0,
+    "case_start": 0.0,
+    "weights": [],
+    "shown": 0.0,
+    "eta": None,
+    "last_print": 0.0,
+    "done": False,
+    "tty": False,
+    "lock": threading.Lock(),
+}
+
+_BAR_WIDTH = 20
+
+
+def _case_weight(row: dict) -> float | None:
+    """Estimate a case's wall time from a cached row.
+
+    Prefers the recorded wall time. Older rows have none, so fall back to the
+    generic rule that a case costs its measured samples plus its compile times.
+    Nothing here names a compiler or a test.
+    """
+    wall = row.get("wall_ms")
+    if isinstance(wall, (int, float)) and not isinstance(wall, bool) and wall > 0:
+        return wall / 1000.0
+    total_ms = 0.0
+    for key, value in row.items():
+        if isinstance(value, str) and value.startswith("timeout >"):
+            try:
+                total_ms += float(value.split(">", 1)[1].rstrip("s")) * 1000.0
+            except ValueError:
+                pass
+            continue
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            continue
+        if key.endswith(" median_ms"):
+            samples = row.get(key[: -len(" median_ms")] + " samples", 1)
+            if (
+                not isinstance(samples, (int, float))
+                or isinstance(samples, bool)
+                or samples < 1
+            ):
+                samples = 1
+            total_ms += value * samples
+        elif key.endswith(" compile ms"):
+            total_ms += value
+    return total_ms / 1000.0 if total_ms > 0 else None
+
+
+def _render_progress(force: bool = False) -> None:
+    with _PROGRESS["lock"]:
+        total_cases = _PROGRESS["total"]
+        if not total_cases:
+            return
+        now = time.perf_counter()
+        if not force and now - _PROGRESS["last_print"] < 1.0:
+            return
+        weights = _PROGRESS["weights"]
+        index = _PROGRESS["index"]
+        current = max(0.0, now - _PROGRESS["case_start"])
+        i = index - 1
+        if 0 <= i < len(weights) and current > weights[i]:
+            # A case that overruns its estimate extends the total, so the ETA
+            # does not pretend the remaining work is free.
+            weights[i] = current
+        total_weight = sum(weights) or 1.0
+        finished = _PROGRESS["done"] or _PROGRESS["step"] in ("done", "cached")
+        if finished:
+            completed = sum(weights[: i + 1]) if i >= 0 else 0.0
+            current = 0.0
+        else:
+            completed = sum(weights[: max(0, i)])
+        fraction = min(1.0, (completed + current) / total_weight)
+        if _PROGRESS["done"]:
+            fraction = 1.0
+        elif not finished:
+            # Do not show 100% while the current case is still running.
+            fraction = min(0.99, fraction)
+        fraction = min(1.0, max(fraction, _PROGRESS["shown"]))
+        _PROGRESS["shown"] = fraction
+        filled = int(fraction * _BAR_WIDTH)
+        bar = "=" * filled + " " * (_BAR_WIDTH - filled)
+        percent = 100 if fraction >= 1.0 else min(99, int(fraction * 100))
+        elapsed = now - _PROGRESS["start"]
+        remaining = max(0.0, total_weight - completed - current)
+        eta = (
+            remaining
+            if _PROGRESS["eta"] is None
+            else 0.5 * _PROGRESS["eta"] + 0.5 * remaining
+        )
+        _PROGRESS["eta"] = eta
+        detail = _PROGRESS["detail"]
+        suffix = f": {detail}" if detail else ""
+        if fraction >= 1.0:
+            timing = f"  (elapsed {format_duration(elapsed)})"
+        else:
+            timing = (
+                f"  (elapsed {format_duration(elapsed)}, "
+                f"ETA {format_duration(eta)})"
+            )
+        line = (
+            f"[{bar}] {percent:3d}% standouts: {_PROGRESS['case']}: "
+            f"{_PROGRESS['step']}{suffix}{timing}"
+        )
+        if _PROGRESS["tty"]:
+            sys.stderr.write("\r" + line + "\033[K")
+        else:
+            sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+        _PROGRESS["last_print"] = now
+
+
+def _start_progress_ticker():
+    stop = threading.Event()
+
+    def tick() -> None:
+        while not stop.wait(1.0):
+            _render_progress()
+
+    thread = threading.Thread(target=tick, daemon=True)
+    thread.start()
+    return stop, thread
 
 
 def progress(case: str, step: str, detail: str = "") -> None:
-    suffix = f": {detail}" if detail else ""
-    position = ""
-    if _POSITION["total"]:
-        position = f"[{_POSITION['index']}/{_POSITION['total']}] "
-    print(f"{position}standouts: {case}: {step}{suffix}", file=sys.stderr, flush=True)
+    now = time.perf_counter()
+    with _PROGRESS["lock"]:
+        if case != _PROGRESS["case"]:
+            _PROGRESS["case"] = case
+            _PROGRESS["case_start"] = now
+        _PROGRESS["step"] = step
+        _PROGRESS["detail"] = detail
+        i = _PROGRESS["index"] - 1
+        if step in ("done", "cached") and 0 <= i < len(_PROGRESS["weights"]):
+            actual = now - _PROGRESS["case_start"]
+            _PROGRESS["weights"][i] = max(actual, 0.001)
+            _PROGRESS["case_start"] = now
+        if step == "done" and _PROGRESS["index"] >= _PROGRESS["total"]:
+            _PROGRESS["done"] = True
 
 
 def previous_compile_times(
@@ -603,9 +949,25 @@ def _previous_compile_times(
 def load_cache(path: Path) -> dict:
     try:
         data = json.loads(path.read_text())
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    # Older rows stored code bytes under the engine-label key; normalize them
+    # so a cache written before the size-table integration still renders.
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            continue
+        row = entry.get("row")
+        if not isinstance(row, dict):
+            continue
+        for old, new in (
+            ("awib + cc code", "awib code"),
+            ("esotope + cc code", "esotope code"),
+        ):
+            if new not in row and old in row:
+                row[new] = row[old]
+    return data
 
 
 def run_bench(
@@ -614,7 +976,7 @@ def run_bench(
     tritium: Path | None,
     bf_llvm: Path | None,
     esotope: Path | None,
-    repeat: int,
+    repeat: int | None,
     timeout: float,
     compile_timeout: float,
     reference_timeout: float,
@@ -628,14 +990,61 @@ def run_bench(
     cache = {} if rebuild else load_cache(cache_path)
     machine = machine_id()
     compiler_sha = file_sha256(ours)
+    environment = benchmeta.environment()
+    environment_key = benchmeta.environment_key()
+    (work / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
+    print(f"standouts: {benchmeta.describe()}", file=sys.stderr, flush=True)
     rows = []
     ok = True
     selected = [case for case in BENCH_CASES if not only or case[0] in only]
-    _POSITION["total"] = len(selected)
-    benchmark_start = time.perf_counter()
+    known: dict[str, float] = {}
+    same_mode: dict[str, float] = {}
+    exact: dict[str, float] = {}
+    any_weights: dict[str, float] = {}
+    mode = "adaptive" if repeat is None else f"repeat={repeat}"
+    for key, entry in cache.items():
+        if not isinstance(entry, dict):
+            continue
+        row = entry.get("row")
+        if not isinstance(row, dict):
+            continue
+        weight = _case_weight(row)
+        if weight is None:
+            continue
+        parts = key.split("|")
+        case_name = parts[0]
+        any_weights[case_name] = weight
+        if len(parts) > 1 and parts[1] == mode:
+            same_mode[case_name] = weight
+            if (
+                entry.get("compiler") == compiler_sha
+                and len(parts) > 3
+                and parts[3] == environment_key
+            ):
+                exact[case_name] = weight
+    known = {**any_weights, **same_mode, **exact}
+    fallback = (sum(known.values()) / len(known)) if known else 1.0
+    weights = [known.get(case[0], fallback) for case in selected]
+    now = time.perf_counter()
+    _PROGRESS.update(
+        index=0,
+        total=len(selected),
+        case="",
+        step="",
+        detail="",
+        start=now,
+        case_start=now,
+        weights=weights,
+        shown=0.0,
+        eta=None,
+        last_print=0.0,
+        done=False,
+        tty=sys.stderr.isatty(),
+    )
+    stop_ticker, ticker = _start_progress_ticker()
 
     for name, repo, relative, stdin, case_timeout in selected:
-        _POSITION["index"] += 1
+        _PROGRESS["index"] += 1
         source = (work.parent / "src" / repo / relative) if repo else (ROOT / relative)
         if not source.is_file():
             print(f"standouts: skipping {name} (missing {source})", file=sys.stderr)
@@ -645,7 +1054,9 @@ def run_bench(
             stdin_path = Path(str(source) + ".in")
         if stdin is None:
             stdin = stdin_path.read_bytes() if stdin_path.is_file() else b""
-        expected_path = Path(str(source) + ".out")
+        expected_path = source.with_suffix(".out")
+        if not expected_path.is_file():
+            expected_path = Path(str(source) + ".out")
 
         dep_paths = [ours, source]
         for reference in (tritium, awib, bf_llvm, esotope):
@@ -655,7 +1066,8 @@ def run_bench(
             if extra.is_file():
                 dep_paths.append(extra)
         deps = dependencies(dep_paths)
-        key = f"{name}|repeat={repeat}|v3"
+        mode = "adaptive" if repeat is None else f"repeat={repeat}"
+        key = f"{name}|{mode}|v5|{environment_key}"
         entry = cache.get(key)
         if (
             not rebuild
@@ -666,20 +1078,20 @@ def run_bench(
             and entry.get("deps") == deps
             and row_has_compile_times(entry.get("row", {}))
         ):
+            backfill_artifact_sizes(entry["row"], name, work)
             rows.append(entry["row"])
             ok &= bool(entry.get("ok", True))
-            elapsed = time.perf_counter() - benchmark_start
-            remaining = elapsed / _POSITION["index"] * (_POSITION["total"] - _POSITION["index"])
-            progress(name, "cached", f"same compiler and machine; ETA {remaining:.0f}s")
+            progress(name, "cached", "same compiler and machine")
             continue
 
         previous = previous_compile_times(cache, name, machine, compiler_sha, deps)
         reference_previous = previous_reference_compile_times(cache, name, machine, deps)
         limit = min(case_timeout, timeout) if timeout else case_timeout
-        ref_limit = min(limit, reference_timeout) if reference_timeout else limit
+        ref_base = min(limit, reference_timeout) if reference_timeout else limit
         started = time.perf_counter()
         progress(name, "start")
         row: dict = {"case": name, "input": f"{len(stdin)} B"}
+        plans: list[dict] = []
 
         for level, label in (("-O1", "ours"), ("-O2", "ours -O2")):
             exe = work / f"{name}{level}.ours"
@@ -690,9 +1102,11 @@ def run_bench(
             )
             if rebuild or not cached(exe, [source, ours]) or recorded is None:
                 progress(name, label, "compiling")
-                start = time.perf_counter()
-                compiled = run([str(ours), f"@{source}", str(exe), level])
-                row[f"{label} compile ms"] = (time.perf_counter() - start) * 1000
+                compiled, compile_ms, compile_samples = timed_compile(
+                    [str(ours), f"@{source}", str(exe), level]
+                )
+                row[f"{label} compile ms"] = compile_ms
+                row[f"{label} compile samples"] = compile_samples
                 write_compile_ms(exe, row[f"{label} compile ms"])
                 progress(name, label, f"compiled in {row[f'{label} compile ms'] / 1000:.2f}s")
                 if compiled.returncode != 0:
@@ -701,36 +1115,39 @@ def run_bench(
                     continue
             else:
                 row[f"{label} compile ms"] = recorded
+                row[f"{label} compile samples"] = 1
                 progress(name, label, "using cached binary")
-            progress(name, label, "running")
-            try:
-                measured = median_run([str(exe)], stdin, repeat, limit)
-            except subprocess.TimeoutExpired:
-                row[label] = f"timeout >{limit:g}s"
-                ok = False
-                continue
-            if "error" in measured:
-                row[label] = measured["error"]
-                ok = False
-            else:
-                row[label] = measured["ms"]
-                row[f"{label} size"] = exe.stat().st_size
-                row[f"{label} hash"] = measured.get("sha256", "")
-                progress(name, label, f"ran in {measured['ms']:.0f} ms")
+            progress(name, label, "queued")
+            plans.append(
+                {
+                    "key": label,
+                    "command": [str(exe)],
+                    "stdin": stdin,
+                    "limit": limit,
+                    "hash_key": f"{label} hash",
+                    "size_key": f"{label} size",
+                    "path": exe,
+                    "fatal": True,
+                }
+            )
 
         if tritium is not None:
-            progress(name, "Tritium", "running")
-            try:
-                measured = median_run([str(tritium), "-b", "-z", str(source)], stdin, repeat, ref_limit)
-            except subprocess.TimeoutExpired:
-                row["Tritium"] = f"timeout >{limit:g}s"
-            else:
-                if "error" in measured:
-                    row["Tritium"] = measured["error"]
-                    row["Tritium check"] = "MISMATCH"
-                else:
-                    row["Tritium"] = measured["ms"]
-                    row["Tritium hash"] = measured.get("sha256", "")
+            progress(name, "Tritium", "queued")
+            plans.append(
+                {
+                    "key": "Tritium",
+                    "command": [str(tritium), "-b", "-z", str(source)],
+                    "stdin": stdin,
+                    "limit": ref_base,
+                    "limit_base": limit,
+                    "hash_key": "Tritium hash",
+                    "size_key": None,
+                    "path": None,
+                    "check_key": "Tritium check",
+                    "ref": True,
+                    "fatal": False,
+                }
+            )
 
         if bf_llvm is not None:
             try:
@@ -753,19 +1170,25 @@ def run_bench(
                 else:
                     row["bf-llvm compile ms"] = recorded
                     progress(name, "bf-llvm", "using cached binary")
-                progress(name, "bf-llvm", "running")
-                measured = median_run([str(exe)], stdin, repeat, ref_limit)
+                progress(name, "bf-llvm", "queued")
+                plans.append(
+                    {
+                        "key": "bf-llvm",
+                        "command": [str(exe)],
+                        "stdin": stdin,
+                        "limit": ref_base,
+                        "limit_base": limit,
+                        "hash_key": "bf-llvm hash",
+                        "size_key": "bf-llvm size",
+                        "path": exe,
+                        "check_key": "bf-llvm check",
+                        "ref": True,
+                        "fatal": False,
+                    }
+                )
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 row["bf-llvm"] = "error"
                 row["bf-llvm error"] = str(error)[:80]
-            else:
-                row["bf-llvm size"] = exe.stat().st_size
-                if "error" in measured:
-                    row["bf-llvm"] = measured["error"]
-                    row["bf-llvm check"] = "MISMATCH"
-                else:
-                    row["bf-llvm"] = measured["ms"]
-                    row["bf-llvm hash"] = measured.get("sha256", "")
 
         if esotope is not None:
             try:
@@ -788,19 +1211,26 @@ def run_bench(
                 else:
                     row["esotope compile ms"] = recorded
                     progress(name, "esotope", "using cached binary")
-                progress(name, "esotope", "running")
-                measured = median_run([str(exe)], stdin, repeat, ref_limit)
+                progress(name, "esotope", "queued")
+                plans.append(
+                    {
+                        "key": "esotope + cc",
+                        "command": [str(exe)],
+                        "stdin": stdin,
+                        "limit": ref_base,
+                        "limit_base": limit,
+                        "hash_key": "esotope + cc hash",
+                        "size_key": "esotope size",
+                        "path": exe,
+                        "check_key": "esotope + cc check",
+                        "code_key": "esotope",
+                        "ref": True,
+                        "fatal": False,
+                    }
+                )
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 row["esotope + cc"] = "error"
                 row["esotope + cc error"] = str(error)[:80]
-            else:
-                row["esotope size"] = exe.stat().st_size
-                if "error" in measured:
-                    row["esotope + cc"] = measured["error"]
-                    row["esotope + cc check"] = "MISMATCH"
-                else:
-                    row["esotope + cc"] = measured["ms"]
-                    row["esotope + cc hash"] = measured.get("sha256", "")
 
         if awib is not None:
             c_file = work / f"{name}.awib.c"
@@ -853,19 +1283,27 @@ def run_bench(
                     row["awib + cc"] = detail[-1] if detail else "cc error"
                     ok = False
                 else:
-                    progress(name, "awib", "running")
-                    try:
-                        measured = median_run([str(awib_exe)], stdin, repeat, ref_limit)
-                    except subprocess.TimeoutExpired:
-                        row["awib + cc"] = f"timeout >{limit:g}s"
-                    else:
-                        row["awib size"] = awib_exe.stat().st_size
-                        if "error" in measured:
-                            row["awib + cc"] = measured["error"]
-                            row["awib + cc check"] = "MISMATCH"
-                        else:
-                            row["awib + cc"] = measured["ms"]
-                            row["awib hash"] = measured.get("sha256", "")
+                    progress(name, "awib", "queued")
+                    plans.append(
+                        {
+                            "key": "awib + cc",
+                            "command": [str(awib_exe)],
+                            "stdin": stdin,
+                            "limit": ref_base,
+                            "limit_base": limit,
+                            "hash_key": "awib hash",
+                            "size_key": "awib size",
+                            "path": awib_exe,
+                            "check_key": "awib + cc check",
+                            "code_key": "awib",
+                            "ref": True,
+                            "fatal": False,
+                        }
+                    )
+
+        if plans:
+            progress(name, "measure", f"{len(plans)} engines")
+            ok &= measure_plans(row, plans, repeat, reference_timeout)
 
         if expected_path.is_file():
             expected = expected_path.read_bytes()
@@ -887,6 +1325,7 @@ def run_bench(
 
         case_ok = row_ok(row)
         ok &= case_ok
+        row["wall_ms"] = (time.perf_counter() - started) * 1000
         cache[key] = {
             "machine": machine,
             "compiler": compiler_sha,
@@ -895,21 +1334,27 @@ def run_bench(
             "ok": case_ok,
         }
         cache_path.write_text(json.dumps(cache))
-        elapsed = time.perf_counter() - benchmark_start
-        remaining = elapsed / _POSITION["index"] * (_POSITION["total"] - _POSITION["index"])
         progress(
             name,
             "done",
-            f"{time.perf_counter() - started:.1f}s; elapsed {elapsed:.0f}s, ETA {remaining:.0f}s",
+            f"case took {row['wall_ms'] / 1000:.1f}s",
         )
         rows.append(row)
+
+    stop_ticker.set()
+    ticker.join(timeout=0.5)
+    _PROGRESS["done"] = True
+    _render_progress(force=True)
+    if _PROGRESS["tty"]:
+        sys.stderr.write("\n")
+        sys.stderr.flush()
 
     return rows, ok
 
 
 def format_ms(value) -> str:
     if value is None:
-        return "—"
+        return "-"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return str(value)
     return f"{value / 1000:.2f} s" if value >= 1000 else f"{value:.2f} ms"
@@ -917,45 +1362,118 @@ def format_ms(value) -> str:
 
 def format_size(value) -> str:
     if value is None:
-        return "—"
+        return "-"
     if isinstance(value, bool) or not isinstance(value, int):
         return str(value)
     return f"{value:,} B"
 
 
-def paint(text: str, enabled: bool) -> str:
-    return f"\033[1;32m{text}\033[0m" if enabled else text
+_RESET = "\033[0m"
+_BEST_COLOR = "\033[1;36m"  # bold cyan
+_SECOND_COLOR = "\033[1;33m"  # bold yellow
+_TITLE_COLOR = "\033[1;35m"  # bold magenta
+_HEADER_COLOR = "\033[1m"  # bold, adapts to the terminal foreground
+_DIM_COLOR = "\033[2m"
+_WIN_COLOR = "\033[1;32m"  # bold green
+_LOSS_COLOR = "\033[1;31m"  # bold red
+_DRAW_COLOR = "\033[1;33m"  # bold yellow
 
 
-def table(headers: list[str], rows: list[list[str]], best: list[set[int]], color: bool) -> None:
+def paint(text: str, color: str | None) -> str:
+    return f"{color}{text}{_RESET}" if color else text
+
+
+def section(title: str, subtitle: str, color: bool) -> None:
+    if color:
+        print(f"{paint(title, _TITLE_COLOR)}{paint(': ' + subtitle, _DIM_COLOR)}")
+    else:
+        print(f"{title}: {subtitle}")
+
+
+def rank(
+    values: list[tuple[float, int]], relative: float | None
+) -> tuple[set[int], set[int]]:
+    """Return the best and runner-up column indices.
+
+    ``relative`` is the tie tolerance (``None`` means exact equality, for sizes).
+    Tied best cells share the first colour; the next distinct value gets the
+    second colour.
+    """
+    if not values:
+        return set(), set()
+
+    def same(a: float, b: float) -> bool:
+        return a == b if relative is None else is_tie(a, b, relative)
+
+    floor = min(value for value, _ in values)
+    best = {index for value, index in values if same(value, floor)}
+    rest = [(value, index) for value, index in values if index not in best]
+    if not rest:
+        return best, set()
+    runner = min(value for value, _ in rest)
+    second = {index for value, index in rest if same(value, runner)}
+    return best, second
+
+
+def table(
+    headers: list[str],
+    rows: list[list[str]],
+    best: list[set[int]],
+    color: bool,
+    second: list[set[int]] | None = None,
+    bad: list[set[int]] | None = None,
+    styles: list[dict[int, str]] | None = None,
+) -> None:
+    second = second or [set() for _ in rows]
+    bad = bad or [set() for _ in rows]
+    styles = styles or [{} for _ in rows]
     any_best = any(chosen for chosen in best)
-    # Without colour, a leading `*` marks the best cell; reserve one column so
-    # the star does not push the rest of the row out of alignment.
-    extra = 0 if color else (1 if any_best else 0)
+    any_second = any(chosen for chosen in second)
+    # Without colour, a leading `*` marks the best cell and `+` the runner-up;
+    # reserve one column so neither marker pushes the row out of alignment.
+    extra = 0 if color else (1 if (any_best or any_second) else 0)
     widths = [
         max([len(headers[i])] + [len(row[i]) for row in rows]) + extra
         for i in range(len(headers))
     ]
-    print("  ".join(header.ljust(widths[i]) for i, header in enumerate(headers)).rstrip())
-    print("  ".join("-" * width for width in widths))
-    for row, chosen in zip(rows, best):
+    header_line = "  ".join(
+        header.ljust(widths[i]) for i, header in enumerate(headers)
+    ).rstrip()
+    rule = "  ".join("-" * width for width in widths)
+    if color:
+        print(paint(header_line, _HEADER_COLOR))
+        print(paint(rule, _DIM_COLOR))
+    else:
+        print(header_line)
+        print(rule)
+    for row, chosen, runner, rejected, style_map in zip(rows, best, second, bad, styles):
         cells = []
         for i, (cell, width) in enumerate(zip(row, widths)):
             if i in chosen:
                 if color:
-                    cells.append(paint(cell.ljust(width), True))
+                    cells.append(paint(cell.ljust(width), _BEST_COLOR))
                 else:
                     cells.append(("*" + cell).ljust(width))
+            elif i in runner:
+                if color:
+                    cells.append(paint(cell.ljust(width), _SECOND_COLOR))
+                else:
+                    cells.append(("+" + cell).ljust(width))
+            elif i in rejected:
+                if color:
+                    cells.append(paint(cell.ljust(width), _LOSS_COLOR))
+                else:
+                    cells.append((" " * extra + cell).ljust(width))
+            elif color and i in style_map:
+                cells.append(paint(cell.ljust(width), style_map[i]))
             else:
                 prefix = " " * extra
                 cells.append((prefix + cell).ljust(width))
         print("  ".join(cells).rstrip())
-    if any_best:
-        print("\n" + ("best in each row is green" if color else "* = best in each row"))
 
 
 def render_speed(rows: list[dict], color: bool) -> None:
-    print("Speed — median wall time, lower is better")
+    section("Speed", "median wall time, lower is better", color)
     fields = [
         ("ours", "ours -O1"),
         ("ours -O2", "ours -O2"),
@@ -967,14 +1485,16 @@ def render_speed(rows: list[dict], color: bool) -> None:
     headers = ["case"] + [label for _, label in fields]
     body = []
     best = []
-    warned = False
+    second = []
+    bad_sets = []
     for row in rows:
         cells = [row["case"]]
-        for key, _ in fields:
-            cell = format_ms(row.get(key, "—"))
+        bad_set = set()
+        for index, (key, _) in enumerate(fields, start=1):
+            cell = format_ms(row.get(key, "-"))
             if key not in ("ours", "ours -O2") and row.get(f"{key} check") == "MISMATCH":
                 cell += "!"
-                warned = True
+                bad_set.add(index)
             cells.append(cell)
         body.append(cells)
         keys = [key for key, _ in fields]
@@ -986,14 +1506,241 @@ def render_speed(rows: list[dict], color: bool) -> None:
             and not isinstance(value, bool)
             and not (key not in ("ours", "ours -O2") and row.get(f"{key} check") == "MISMATCH")
         ]
-        best.append({min(numeric)[1]} if numeric else set())
-    table(headers, body, best, color)
-    if warned:
-        print("! = output differed or the reference failed")
+        first, runner = rank(numeric, 0.02)
+        best.append(first)
+        second.append(runner)
+        bad_sets.append(bad_set)
+    table(headers, body, best, color, second, bad_sets)
+
+
+def _spread(row: dict, key: str) -> float | None:
+    """p10-p90 spread as a percentage of the median, or ``None``."""
+    median = row.get(key)
+    p10 = row.get(f"{key} p10_ms")
+    p90 = row.get(f"{key} p90_ms")
+    if (
+        isinstance(median, (int, float))
+        and not isinstance(median, bool)
+        and median > 0
+        and isinstance(p10, (int, float))
+        and isinstance(p90, (int, float))
+    ):
+        return max(0.0, (p90 - p10) / median * 100.0)
+    return None
+
+
+def render_dispersion(rows: list[dict], color: bool) -> None:
+    section("Dispersion", "p10-p90 spread as % of median, lower is better", color)
+    fields = [
+        ("ours", "ours -O1"),
+        ("ours -O2", "ours -O2"),
+        ("Tritium", "Tritium"),
+        ("awib + cc", "awib+C"),
+        ("bf-llvm", "bf-llvm"),
+        ("esotope + cc", "esotope+C"),
+    ]
+    headers = ["case"] + [label for _, label in fields]
+    body = []
+    best = []
+    second = []
+    for row in rows:
+        cells = [row["case"]]
+        values = []
+        for key, _ in fields:
+            spread = _spread(row, key)
+            values.append(spread)
+            cells.append(f"{spread:.1f}%" if spread is not None else "-")
+        body.append(cells)
+        numeric = [
+            (value, index + 1)
+            for index, value in enumerate(values)
+            if value is not None
+        ]
+        first, runner = rank(numeric, 0.02)
+        best.append(first)
+        second.append(runner)
+    table(headers, body, best, color, second)
+
+
+def _format_factor(value: float) -> str:
+    if value >= 100:
+        return f"{value:,.0f}×"
+    if value >= 10:
+        return f"{value:.1f}×"
+    return f"{value:.2f}×"
+
+
+def _metric_stats(
+    rows: list[dict],
+    ours_key: str,
+    refs: list[tuple[str, str | None]],
+    relative: float | None,
+) -> dict | None:
+    ratios: list[float] = []
+    wins = draws = losses = 0
+    best_win: tuple[float, str] | None = None
+    worst_loss: tuple[float, str] | None = None
+    for row in rows:
+        if row.get("case") == "startup":
+            continue
+        mine = row.get(ours_key)
+        if (
+            not isinstance(mine, (int, float))
+            or isinstance(mine, bool)
+            or mine <= 0
+        ):
+            continue
+        values = []
+        for key, check in refs:
+            value = row.get(key)
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value > 0
+                and (not check or row.get(check) != "MISMATCH")
+            ):
+                values.append(value)
+        if not values:
+            continue
+        floor = min(values)
+        ratios.append(mine / floor)
+        draw = mine == floor if relative is None else is_tie(mine, floor, relative)
+        if draw:
+            draws += 1
+            continue
+        case = row["case"]
+        if mine < floor:
+            wins += 1
+            factor = floor / mine
+            if best_win is None or factor > best_win[0]:
+                best_win = (factor, case)
+        else:
+            losses += 1
+            factor = mine / floor
+            if worst_loss is None or factor > worst_loss[0]:
+                worst_loss = (factor, case)
+    if not ratios:
+        return None
+    return {
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "geomean": geomean(ratios),
+        "best_win": best_win,
+        "worst_loss": worst_loss,
+    }
+
+
+def _metric_definitions(mode: str) -> list[tuple[str, str, str, list, float | None]]:
+    speed = [
+        ("Tritium", "Tritium check"),
+        ("awib + cc", "awib + cc check"),
+        ("bf-llvm", "bf-llvm check"),
+        ("esotope + cc", "esotope + cc check"),
+    ]
+    file_size = [
+        ("awib size", "awib + cc check"),
+        ("bf-llvm size", "bf-llvm check"),
+        ("esotope size", "esotope + cc check"),
+    ]
+    code_size = [
+        ("awib code", "awib + cc check"),
+        ("bf-llvm code", "bf-llvm check"),
+        ("esotope code", "esotope + cc check"),
+    ]
+    compile_time = [
+        ("awib compile ms", None),
+        ("bf-llvm compile ms", None),
+        ("esotope compile ms", None),
+    ]
+    definitions = []
+    if mode in ("all", "speed"):
+        definitions.append(("speed", "-O1", "ours", speed, 0.02))
+        definitions.append(("speed", "-O2", "ours -O2", speed, 0.02))
+    if mode in ("all", "size"):
+        definitions.append(("size (file)", "-O1", "ours size", file_size, None))
+        definitions.append(("size (file)", "-O2", "ours -O2 size", file_size, None))
+        definitions.append(("size (code)", "-O1", "ours code", code_size, None))
+        definitions.append(("size (code)", "-O2", "ours -O2 code", code_size, None))
+    if mode in ("all", "compile"):
+        definitions.append(("compile", "-O1", "ours compile ms", compile_time, 0.02))
+        definitions.append(("compile", "-O2", "ours -O2 compile ms", compile_time, 0.02))
+    return definitions
+
+
+def render_metrics_summary(rows: list[dict], mode: str, color: bool) -> None:
+    headers = [
+        "metric",
+        "ours",
+        "wins",
+        "draws",
+        "losses",
+        "geomean",
+        "best win",
+        "worst loss",
+    ]
+    body = []
+    styles = []
+    for metric, flag, ours_key, refs, relative in _metric_definitions(mode):
+        stats = _metric_stats(rows, ours_key, refs, relative)
+        if stats is None:
+            continue
+        geomean_text = (
+            f"{stats['geomean']:.2f}×" if stats["geomean"] >= 0.01 else "<0.01×"
+        )
+        win = (
+            f"{stats['best_win'][1]} {_format_factor(stats['best_win'][0])}"
+            if stats["best_win"]
+            else "-"
+        )
+        loss = (
+            f"{stats['worst_loss'][1]} {_format_factor(stats['worst_loss'][0])}"
+            if stats["worst_loss"]
+            else "-"
+        )
+        body.append(
+            [
+                metric,
+                flag,
+                str(stats["wins"]),
+                str(stats["draws"]),
+                str(stats["losses"]),
+                geomean_text,
+                win,
+                loss,
+            ]
+        )
+        styles.append(
+            {
+                2: _WIN_COLOR if stats["wins"] else _DIM_COLOR,
+                3: _DRAW_COLOR if stats["draws"] else _DIM_COLOR,
+                4: _LOSS_COLOR if stats["losses"] else _DIM_COLOR,
+                5: (
+                    _DRAW_COLOR
+                    if is_tie(stats["geomean"], 1.0, 0.02)
+                    else (_WIN_COLOR if stats["geomean"] < 1 else _LOSS_COLOR)
+                ),
+                6: _WIN_COLOR if stats["best_win"] else _DIM_COLOR,
+                7: _LOSS_COLOR if stats["worst_loss"] else _DIM_COLOR,
+            }
+        )
+    if not body:
+        return
+    section(
+        "Summary",
+        "ours vs the best reference (ratio = ours/best, <1 is better)",
+        color,
+    )
+    table(headers, body, [set() for _ in body], color, styles=styles)
+    note = (
+        "* best   + second   ! mismatch/failed   ratio <1 better   "
+        "startup excluded   code excludes libc"
+    )
+    print(paint(note, _DIM_COLOR) if color else note)
 
 
 def render_size(rows: list[dict], color: bool) -> None:
-    print("Size — generated binary, lower is better")
+    section("Size", "generated binary, lower is better", color)
     fields = [
         ("ours size", "ours -O1"),
         ("ours -O2 size", "ours -O2"),
@@ -1004,7 +1751,8 @@ def render_size(rows: list[dict], color: bool) -> None:
     headers = ["case"] + [label for _, label in fields]
     body = []
     best = []
-    warned = False
+    second = []
+    bad_sets = []
     check_key = {
         "awib size": "awib + cc check",
         "bf-llvm size": "bf-llvm check",
@@ -1012,11 +1760,12 @@ def render_size(rows: list[dict], color: bool) -> None:
     }
     for row in rows:
         cells = [row["case"]]
-        for key, _ in fields:
-            cell = format_size(row.get(key, "—"))
+        bad_set = set()
+        for index, (key, _) in enumerate(fields, start=1):
+            cell = format_size(row.get(key, "-"))
             if row.get(check_key.get(key, "")) == "MISMATCH":
                 cell += "!"
-                warned = True
+                bad_set.add(index)
             cells.append(cell)
         body.append(cells)
         keys = [key for key, _ in fields]
@@ -1028,14 +1777,63 @@ def render_size(rows: list[dict], color: bool) -> None:
             and not isinstance(value, bool)
             and row.get(check_key.get(key, "")) != "MISMATCH"
         ]
-        best.append({min(numeric)[1]} if numeric else set())
-    table(headers, body, best, color)
-    if warned:
-        print("! = output differed or the reference failed")
+        first, runner = rank(numeric, None)
+        best.append(first)
+        second.append(runner)
+        bad_sets.append(bad_set)
+    table(headers, body, best, color, second, bad_sets)
+
+    print()
+    section(
+        "Code",
+        "executable PT_LOAD bytes (libc and loader excluded), lower is better",
+        color,
+    )
+    code_fields = [
+        ("ours code", "ours -O1"),
+        ("ours -O2 code", "ours -O2"),
+        ("awib code", "awib+C"),
+        ("bf-llvm code", "bf-llvm"),
+        ("esotope code", "esotope+C"),
+    ]
+    headers = ["case"] + [label for _, label in code_fields]
+    body = []
+    best = []
+    second = []
+    bad_sets = []
+    check_key = {
+        "awib code": "awib + cc check",
+        "bf-llvm code": "bf-llvm check",
+        "esotope code": "esotope + cc check",
+    }
+    for row in rows:
+        cells = [row["case"]]
+        bad_set = set()
+        for index, (key, _) in enumerate(code_fields, start=1):
+            cell = format_size(row.get(key, "-"))
+            if row.get(check_key.get(key, "")) == "MISMATCH":
+                cell += "!"
+                bad_set.add(index)
+            cells.append(cell)
+        body.append(cells)
+        keys = [key for key, _ in code_fields]
+        values = [row.get(key) for key in keys]
+        numeric = [
+            (value, index + 1)
+            for index, (key, value) in enumerate(zip(keys, values))
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and row.get(check_key.get(key, "")) != "MISMATCH"
+        ]
+        first, runner = rank(numeric, None)
+        best.append(first)
+        second.append(runner)
+        bad_sets.append(bad_set)
+    table(headers, body, best, color, second, bad_sets)
 
 
 def render_compile(rows: list[dict], color: bool) -> None:
-    print("Compile time — lower is better")
+    section("Compile time", "lower is better", color)
     fields = [
         ("ours compile ms", "ours -O1"),
         ("ours -O2 compile ms", "ours -O2"),
@@ -1046,6 +1844,7 @@ def render_compile(rows: list[dict], color: bool) -> None:
     headers = ["case"] + [label for _, label in fields]
     body = []
     best = []
+    second = []
     for row in rows:
         body.append([row["case"]] + [format_ms(row.get(key)) for key, _ in fields])
         values = [row.get(key) for key, _ in fields]
@@ -1054,12 +1853,14 @@ def render_compile(rows: list[dict], color: bool) -> None:
             for index, value in enumerate(values)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
         ]
-        best.append({min(numeric)[1]} if numeric else set())
-    table(headers, body, best, color)
-    print("Tritium is an interpreter, so it has no compile row.")
+        first, runner = rank(numeric, 0.02)
+        best.append(first)
+        second.append(runner)
+    table(headers, body, best, color, second)
 
 
 def render_full(rows: list[dict], color: bool) -> None:
+    section("Full", "raw speed and size", color)
     headers = [
         "case",
         "ours -O1",
@@ -1077,6 +1878,7 @@ def render_full(rows: list[dict], color: bool) -> None:
     ]
     body = []
     best = []
+    second = []
     for row in rows:
         bad = [
             engine
@@ -1093,54 +1895,74 @@ def render_full(rows: list[dict], color: bool) -> None:
         body.append(
             [
                 row["case"],
-                format_ms(row.get("ours", "—")),
-                format_ms(row.get("ours -O2", "—")),
-                format_ms(row.get("Tritium", "—")),
-                format_ms(row.get("awib + cc", "—")),
-                format_ms(row.get("bf-llvm", "—")),
-                format_ms(row.get("esotope + cc", "—")),
-                format_size(row.get("ours size", "—")),
-                format_size(row.get("ours -O2 size", "—")),
-                format_size(row.get("awib size", "—")),
-                format_size(row.get("bf-llvm size", "—")),
-                format_size(row.get("esotope size", "—")),
+                format_ms(row.get("ours", "-")),
+                format_ms(row.get("ours -O2", "-")),
+                format_ms(row.get("Tritium", "-")),
+                format_ms(row.get("awib + cc", "-")),
+                format_ms(row.get("bf-llvm", "-")),
+                format_ms(row.get("esotope + cc", "-")),
+                format_size(row.get("ours size", "-")),
+                format_size(row.get("ours -O2 size", "-")),
+                format_size(row.get("awib size", "-")),
+                format_size(row.get("bf-llvm size", "-")),
+                format_size(row.get("esotope size", "-")),
                 "output mismatch: " + ", ".join(bad) if bad else "ok / n/a",
             ]
         )
+        time_check = {
+            "Tritium": "Tritium check",
+            "awib + cc": "awib + cc check",
+            "bf-llvm": "bf-llvm check",
+            "esotope + cc": "esotope + cc check",
+        }
         times = [
             (row.get(key), index)
             for index, key in enumerate(
                 ("ours", "ours -O2", "Tritium", "awib + cc", "bf-llvm", "esotope + cc"),
                 start=1,
             )
-            if isinstance(row.get(key), (int, float)) and not isinstance(row.get(key), bool)
+            if isinstance(row.get(key), (int, float))
+            and not isinstance(row.get(key), bool)
+            and row.get(time_check.get(key, "")) != "MISMATCH"
         ]
+        size_check = {
+            "awib size": "awib + cc check",
+            "bf-llvm size": "bf-llvm check",
+            "esotope size": "esotope + cc check",
+        }
         sizes = [
             (row.get(key), index)
             for index, key in enumerate(
                 ("ours size", "ours -O2 size", "awib size", "bf-llvm size", "esotope size"),
                 start=7,
             )
-            if isinstance(row.get(key), int) and not isinstance(row.get(key), bool)
+            if isinstance(row.get(key), int)
+            and not isinstance(row.get(key), bool)
+            and row.get(size_check.get(key, "")) != "MISMATCH"
         ]
-        chosen = set()
-        if times:
-            chosen.add(min(times)[1])
-        if sizes:
-            chosen.add(min(sizes)[1])
-        best.append(chosen)
-    table(headers, body, best, color)
+        first_time, second_time = rank(times, 0.02)
+        first_size, second_size = rank(sizes, None)
+        best.append(first_time | first_size)
+        second.append(second_time | second_size)
+    table(headers, body, best, color, second)
+    print(paint("* best   + second", _DIM_COLOR) if color else "* = best, + = second")
 
 
 def render_bench(rows: list[dict], mode: str, color: bool) -> None:
+    print()
     if mode in ("all", "speed"):
         render_speed(rows, color)
+        print()
+        render_dispersion(rows, color)
     if mode in ("all", "size"):
         print()
         render_size(rows, color)
     if mode in ("all", "compile"):
         print()
         render_compile(rows, color)
+    if mode in ("all", "speed", "size", "compile"):
+        print()
+        render_metrics_summary(rows, mode, color)
     if mode == "full":
         render_full(rows, color)
 
@@ -1169,7 +1991,14 @@ def main() -> int:
         "--table", choices=["all", "full", "speed", "size", "compile"], default="all"
     )
     parser.add_argument("--color", choices=["auto", "always", "never"], default="auto")
-    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=None,
+        metavar="N",
+        help="fixed samples per measurement; omit for the official adaptive "
+        "budget (20 samples under 2 s, 10 under 5 s, 5 under 10 s, else 3)",
+    )
     parser.add_argument("--only", default=None, help="comma-separated case names")
     parser.add_argument(
         "--compile-timeout",
@@ -1248,7 +2077,6 @@ def main() -> int:
         ensure_repo("tritium", work)
         ok &= run_torture(ours, tritium, work, timeout)
     if options.mode in ("bench", "all"):
-        print("\n## Benchmark")
         needed = {case[1] for case in BENCH_CASES if case[1] is not None}
         for repo in sorted(needed):
             ensure_repo(repo, work)

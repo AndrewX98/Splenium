@@ -25,7 +25,7 @@ AMD Ryzen 5 PRO 4650U with Radeon Graphics · Linux 7.0.10-2-cachyos · 12 cores
 | 2026-12-07 00:15:03 | baseline-rerun | 6e53c6dd1de4 | no | 632,072 | 11 | 59,408 | 2.237 |
 | 2026-12-07 13:45:46 | before | 28a314406320 | no | 432,200 | 11 | 39,760 | 2.198 |
 | 2026-12-07 14:01:41 | before | 8ce749e7a449 | no | 447,600 | 11 | 24,416 | 1.564 |
-| 2026-12-08 17:18:51 | — | dfa2b7e070fd | no | 529,424 | 12 | 50,668 | 1.316 |
+| 2026-12-08 17:18:51 | - | dfa2b7e070fd | no | 529,424 | 12 | 50,668 | 1.316 |
 
 
 <!-- bench_history:prose -->
@@ -72,7 +72,7 @@ builds that commit in a throwaway worktree and never stores the binary.
 
 ## Final baseline vs merged
 
-The final record is `merged` at commit `54b703de31d3`: lanes 01–03 plus the lane
+The final record is `merged` at commit `54b703de31d3`: lanes 01-03 plus the lane
 05 compiler profile. The earlier `merged` row at `ad90d82e2f3c` is the same
 generated programs before the profile change, kept as part of the history.
 The `baseline-rerun` row re-measures `6e53c6d` with the final harness; comparing
@@ -89,8 +89,8 @@ that fresh baseline with the final record gives:
 | fold | 1040→832 | -20.0% | 17→17 | 4.48→4.45 | 0.99x |
 | loop | 1056→840 | -20.5% | 21→21 | 383.66→365.75 | 0.95x |
 | move | 920→760 | -17.4% | 6→6 | 43.27→28.01 | 0.65x |
-| tictactoe | 26,848→17,088 | -36.4% | 2769→2769 | — | — |
-| a134393 | 23,488→14,864 | -36.7% | 1955→1955 | — | — |
+| tictactoe | 26,848→17,088 | -36.4% | 2769→2769 | - | - |
+| a134393 | 23,488→14,864 | -36.7% | 1955→1955 | - | - |
 
 Totals: generated size **59,408 → 39,760 B (-33.1%)** over the 11 common cases;
 host compiler **632,072 → 432,200 B (-31.6%)**. The two large examples shrink by

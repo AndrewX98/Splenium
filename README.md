@@ -127,15 +127,12 @@ three, so `255` still lines up with `0` and the brackets never touch a digit.
 
 ## Performance and size
 
-`make bench-corpus` builds the release compiler if needed, then compiles and
-runs the corpus in `bench/`, reporting compile time, generated size, run time
-and an output hash per case.
-
 `make bench` is the cross-reference benchmark: one run prints speed, generated
 size and compile time for this compiler and awib, Tritium, bf-llvm and
 esotope. Results are cached for the same compiler binary and machine, so a
-second run is instant; `make bench REPEAT=1` takes a quick sample. The full history and per-case numbers live in
-[BENCHMARKS.md](BENCHMARKS.md); this is the summary for the merged tree (lanes
+second run is instant; `make bench-quick` takes a quick sample. The full history
+and per-case numbers live in [BENCHMARKS.md](BENCHMARKS.md); `make bench-record`
+refreshes that ledger. This is the summary for the merged tree (lanes
 01–03 plus the size-focused build profile):
 
 | measurement | baseline `6e53c6d` | merged `54b703d` |

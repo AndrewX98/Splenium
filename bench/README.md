@@ -17,15 +17,29 @@ timing, not for CI.
 | `move.bf` | pointer movement inside a non-foldable loop | `Move` encoding cost |
 | `scan.bf` | long stride-1 scans back and forth over a non-zero run | scan-loop lowering (SIMD and stride blocks) |
 
+`cases/` holds input-bearing programs used by the cross-reference harness:
+
+| file | shape | purpose |
+|------|-------|---------|
+| `cases/wc.bf` | line/word/byte count | input parsing and a small report |
+| `cases/cat2.bf` | read-until-zero echo | read path and EOF handling |
+| `cases/dbf2c.bf` | BF→C translator | reads a program and emits ~37 KB of C |
+
+Their inputs and expected outputs are sidecars (`Name.in`, `Name.out`). The three
+programs come from `pablojorge/brainfuck` (MIT); `cases/dbf2c.in` is
+`examples/tictactoe.bf`.
+
 `examples/tictactoe.bf` and `examples/a134393.bf` are also measured
 compile-only by the harness. `examples/lostkingdom.bf` is an interactive text
 adventure: it compiles, but it is not part of any batch benchmark.
 
-The cross-reference benchmark (`make bench`) uses larger programs — `mandelbrot`, `dbfi`, `factor`, `hanoi`, `long` and awib's own
-92 KB output — fetched from pinned repositories instead of vendored here. See
-[`refs/README.md`](refs/README.md).
+The cross-reference benchmark (`make bench`) uses larger programs — `mandelbrot`,
+`dbfi`, `factor`, `hanoi`, `long`, awib's own 92 KB output, the three `cases/`
+programs, and a set of Cristofani/Tritium programs (`Collatz`, `Counter`,
+`SelfInt`, `Prime8`, `Life`, `Beer`, `Golden`, `numwarp`) — fetched from pinned
+repositories or vendored here. See [`refs/README.md`](refs/README.md).
 
-`tools/bench.py` prints one table. `tools/bench_history.py` builds a version,
-runs the harness and stores the result as a JSON record in `bench/results/`, so
-the history of "which commit produced which size and speed" lives in Git
-without storing binaries. See `bench/results/README.md`.
+`tools/bench.py` is the internal corpus runner used by `tools/bench_history.py`
+to produce the versioned ledger; it is not a separate make target. The history
+of "which commit produced which size and speed" lives in Git without storing
+binaries. See `bench/results/README.md`.

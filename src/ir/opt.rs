@@ -593,10 +593,8 @@ impl Abstract {
         if let Some(cell) = &mut self.base {
             cell.stable = false;
         }
-        for value in self.cells.values_mut() {
-            if let Some(cell) = value {
-                cell.stable = false;
-            }
+        for cell in self.cells.values_mut().flatten() {
+            cell.stable = false;
         }
     }
 
@@ -633,6 +631,39 @@ impl Abstract {
                     let current = self.cur;
                     self.set(
                         current,
+                        Some(KnownCell {
+                            value: 0,
+                            stable: true,
+                        }),
+                    );
+                    out.push(op.clone());
+                }
+                Kind::GuardedClear(offsets) => {
+                    let control = self.cur;
+                    match self.get(control) {
+                        Some(known) if known.value == 0 => {
+                            // The loop never ran, so no other cell changed.
+                        }
+                        Some(_) => {
+                            for offset in offsets {
+                                self.set(
+                                    control + i64::from(*offset),
+                                    Some(KnownCell {
+                                        value: 0,
+                                        stable: true,
+                                    }),
+                                );
+                            }
+                        }
+                        None => {
+                            for offset in offsets {
+                                self.set(control + i64::from(*offset), None);
+                            }
+                        }
+                    }
+                    // Whatever the starting value, the control cell ends at 0.
+                    self.set(
+                        control,
                         Some(KnownCell {
                             value: 0,
                             stable: true,

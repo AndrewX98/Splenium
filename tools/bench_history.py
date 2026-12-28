@@ -298,6 +298,7 @@ def _record_binary(
         str(options.compile_repeat),
         "--run-repeat",
         str(options.run_repeat),
+        "--quiet",
     ]
     if options.quick:
         command.append("--quick")
@@ -359,7 +360,7 @@ def _print_totals(record: dict) -> None:
         "  generated size: {} B | compiler: {} B | run geomean: {} ms".format(
             f"{totals_['generated_size_bytes']:,}",
             f"{record['compiler']['size']:,}",
-            totals_["run_geomean_ms"] if totals_["run_geomean_ms"] is not None else "—",
+            totals_["run_geomean_ms"] if totals_["run_geomean_ms"] is not None else "-",
         )
     )
 
@@ -391,14 +392,14 @@ def command_list(options: argparse.Namespace) -> int:
         print(
             "| {date} | {label} | {sha} | {dirty} | {opt} | {compiler} | {cases} | {generated} | {run} |".format(
                 date=record.get("recorded_at", "?")[:19].replace("T", " "),
-                label=record.get("label") or "—",
+                label=record.get("label") or "-",
                 sha=record.get("git", {}).get("sha", "?")[:12],
                 dirty="yes" if record.get("git", {}).get("dirty") else "no",
                 opt=record.get("opt", "?"),
                 compiler=f"{record.get('compiler', {}).get('size', 0):,}",
                 cases=totals_.get("case_count", "?"),
                 generated=f"{totals_.get('generated_size_bytes', 0):,}",
-                run=totals_.get("run_geomean_ms", "—"),
+                run=totals_.get("run_geomean_ms", "-"),
             )
         )
     return 0
@@ -410,7 +411,7 @@ def _case_map(record: dict) -> dict[str, dict]:
 
 def _percent(new: float, old: float) -> str:
     if old in (0, None) or old != old:
-        return "—"
+        return "-"
     return f"{(new - old) / old * 100:+.1f}%"
 
 
@@ -433,8 +434,8 @@ def command_compare(options: argparse.Namespace) -> int:
     if set(a_cases) != set(b_cases):
         warnings.append("records cover different case sets; totals use the common cases")
 
-    print(f"A: {first.get('label') or '—'} {first.get('git', {}).get('sha', '?')[:12]}")
-    print(f"B: {second.get('label') or '—'} {second.get('git', {}).get('sha', '?')[:12]}")
+    print(f"A: {first.get('label') or '-'} {first.get('git', {}).get('sha', '?')[:12]}")
+    print(f"B: {second.get('label') or '-'} {second.get('git', {}).get('sha', '?')[:12]}")
     if warnings:
         print("\n".join(f"WARNING: {warning}" for warning in warnings))
     print()
@@ -445,17 +446,17 @@ def command_compare(options: argparse.Namespace) -> int:
     for name in names:
         a, b = a_cases.get(name), b_cases.get(name)
         if not a or not b:
-            print(f"| {name} | — | — | — | — | — | missing |")
+            print(f"| {name} | - | - | - | - | - | missing |")
             continue
         size = f"{a.get('size', 0)}→{b.get('size', 0)}"
         delta = _percent(b.get("size", 0), a.get("size", 0))
         ops = f"{a.get('ops', '?')}→{b.get('ops', '?')}"
         if "run_s" in a and "run_s" in b:
             run = f"{a['run_s'] * 1000:.2f}→{b['run_s'] * 1000:.2f}"
-            ratio = f"{b['run_s'] / a['run_s']:.2f}x" if a["run_s"] > 0 else "—"
+            ratio = f"{b['run_s'] / a['run_s']:.2f}x" if a["run_s"] > 0 else "-"
         else:
-            run, ratio = "—", "—"
-        check = "—"
+            run, ratio = "-", "-"
+        check = "-"
         if a.get("stdout_sha256") and b.get("stdout_sha256"):
             if a["stdout_sha256"] != b["stdout_sha256"]:
                 check = "MISMATCH"
@@ -513,19 +514,18 @@ def command_report(options: argparse.Namespace) -> int:
             lines.append(
                 "| {date} | {label} | {sha} | {dirty} | {compiler} | {cases} | {generated} | {run} |".format(
                     date=record.get("recorded_at", "?")[:19].replace("T", " "),
-                    label=record.get("label") or "—",
+                    label=record.get("label") or "-",
                     sha=record.get("git", {}).get("sha", "?")[:12],
                     dirty="yes" if record.get("git", {}).get("dirty") else "no",
                     compiler=f"{record.get('compiler', {}).get('size', 0):,}",
                     cases=totals_.get("case_count", "?"),
                     generated=f"{totals_.get('generated_size_bytes', 0):,}",
-                    run=totals_.get("run_geomean_ms", "—"),
+                    run=totals_.get("run_geomean_ms", "-"),
                 )
             )
         lines.append("")
 
     text = "\n".join(lines)
-    print(text)
     if options.markdown:
         destination = Path(options.markdown)
         prose = ""
@@ -538,7 +538,9 @@ def command_report(options: argparse.Namespace) -> int:
         if prose:
             body += "\n" + prose
         destination.write_text(body.rstrip("\n") + "\n")
-        print(f"\nwrote {options.markdown}")
+        print(f"wrote {options.markdown} ({len(records)} records)")
+    else:
+        print(text)
     return 0
 
 

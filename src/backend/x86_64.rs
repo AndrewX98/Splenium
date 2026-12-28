@@ -665,6 +665,82 @@ fn canonical_disp(d: i32) -> i32 {
     }
 }
 
+/// Recognize the stride loop that distributes the control byte into a fixed
+/// number of neighbouring cells.
+///
+/// The shape is `Add(255)` (the control counts down), then one `MulAdd` per
+/// source cell `0..n` with a common target offset `S`, and a net pointer move
+/// of `S`:
+///
+/// ```text
+/// Loop([Add(255), MulAdd([(S, 1)]), Move(1), MulAdd([(S, 1)]), Move(3)])
+/// ```
+///
+/// The sources may be visited in any order (`life` has both `0,1` and `1,0`),
+/// as long as each appears exactly once and the net advance is the target
+/// offset. Only the full 65,536-cell aliased tape qualifies, so wrapped offsets
+/// are plain displacements.
+fn distribute_shape(body: &[Op]) -> Option<(i16, usize)> {
+    const TAPE: i64 = 65_536;
+    let mut cur = 0i64;
+    let mut offset: Option<i16> = None;
+    let mut sources: Vec<i64> = Vec::new();
+
+    for (index, op) in body.iter().enumerate() {
+        match &op.kind {
+            Kind::Add(255) if index == 0 && cur.rem_euclid(TAPE) == 0 && sources.is_empty() => {}
+            Kind::Move(delta) => cur += i64::from(*delta),
+            Kind::MulAdd(targets) => {
+                let [(target, factor)] = targets.as_slice() else {
+                    return None;
+                };
+                if *factor != 1 {
+                    return None;
+                }
+                let target = *target as i16;
+                match offset {
+                    Some(previous) if previous != target => return None,
+                    None => offset = Some(target),
+                    Some(_) => {}
+                }
+                sources.push(cur.rem_euclid(TAPE));
+                if sources.len() > 4 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let stride = offset?;
+    let count = sources.len();
+    if count == 0 || stride == 0 {
+        return None;
+    }
+    if cur.rem_euclid(TAPE) != i64::from(stride).rem_euclid(TAPE) {
+        return None;
+    }
+
+    // Sources must be exactly `0..count`, each once.
+    let mut seen = vec![false; count];
+    for source in sources {
+        if source < 0 || source >= count as i64 || seen[source as usize] {
+            return None;
+        }
+        seen[source as usize] = true;
+    }
+    // A target cell must not alias a source cell: the source clear would
+    // otherwise clobber the next control or a value another `MulAdd` reads.
+    for index in 0..count as i64 {
+        let target = (i64::from(stride) + index).rem_euclid(TAPE);
+        if target < count as i64 {
+            return None;
+        }
+    }
+
+    Some((stride, count))
+}
+
 impl Generator {
     fn label(&mut self) -> String {
         let label = format!(".Lprogram_{}", self.next_label);
@@ -720,6 +796,17 @@ impl Generator {
         }
     }
 
+    /// Address a cell `offset` cells from the current one on the aliased tape.
+    ///
+    /// The four-copy mapping makes every wrapped offset a legal signed
+    /// displacement, so no pointer copy is needed. `deferred` is normally zero
+    /// at a loop boundary; including it keeps the helper correct if a caller
+    /// has a pending fold.
+    fn alias_cell(&self, offset: i32) -> String {
+        let disp = canonical_disp(offset + self.deferred);
+        format!("{disp}(%rbx,%r9)")
+    }
+
     /// Emit the deferred pointer movement, leaving `%rbx` canonical again.
     ///
     /// Only plain `addw` is used: the 16-bit add wraps exactly like the tape
@@ -731,6 +818,37 @@ impl Generator {
             self.line(depth, &format!("addw\t${}, %bx", self.deferred));
         }
         self.deferred = 0;
+    }
+
+    /// Store zero to the cell `offset` cells from the current one.
+    ///
+    /// `offset` is signed and wrapping, exactly like a `MulAdd` target. The
+    /// current cell is not changed, and a pending deferred pointer movement is
+    /// preserved for the caller's next access.
+    fn emit_clear_at(&mut self, offset: i32, cfg: &Config, depth: usize) {
+        let mask = cfg.semantics.tape_mask();
+        if self.tape_alias {
+            let disp = canonical_disp(offset + self.deferred);
+            self.line(depth, &format!("movb\t{}, {disp}(%rbx,%r9)", self.zero()));
+        } else if mask == 0xFFFF {
+            self.line(depth, "movl\t%ebx, %edx");
+            self.line(depth, &format!("addw\t${}, %dx", offset as i16));
+            let target = if self.tape_base {
+                "(%rdx,%r9)"
+            } else {
+                "tape(%rdx)"
+            };
+            self.line(depth, &format!("movb\t{}, {target}", self.zero()));
+        } else {
+            self.line(depth, &format!("leal\t{offset}(%rbx), %edx"));
+            self.line(depth, &format!("andl\t${mask}, %edx"));
+            let target = if self.tape_base {
+                "(%rdx,%r9)"
+            } else {
+                "tape(%rdx)"
+            };
+            self.line(depth, &format!("movb\t{}, {target}", self.zero()));
+        }
     }
 
     /// Hand the current source offset to the tracer and snapshot the machine.
@@ -779,7 +897,8 @@ impl Generator {
         }
     }
 
-    /// Emit a `Loop` (or, while tracing, the pre-scan shape of a `Scan`).
+    /// Emit an `Loop` whose body advances the pointer by a fixed stride while
+    /// distributing the control byte into neighbouring cells.
     fn emit_loop(&mut self, src: u32, body: &[Op], cfg: &Config, depth: usize) {
         let top = self.label();
         if cfg.trace.is_none() {
@@ -790,6 +909,17 @@ impl Generator {
             // after the body) must see a canonical pointer, and the back edge
             // enters `top` with that same canonical state.
             self.flush(depth);
+            // A stride loop that distributes the control byte into a few
+            // neighbours is the hot shape in `life`. Keep the control in a
+            // register across the back edge instead of storing it and loading
+            // it again; the full tape alias makes the neighbouring cells plain
+            // displacements.
+            if self.tape_alias
+                && let Some((stride, sources)) = distribute_shape(body)
+            {
+                self.emit_distribute(stride, sources, cfg, depth);
+                return;
+            }
             self.line(depth, &format!("jmp\t{test}"));
             // Wide scans (`[>>>>>>]`) stay ordinary loops and are usually the
             // hottest loops in an interpreter; align just these tight bodies,
@@ -822,6 +952,54 @@ impl Generator {
             self.line(depth, &format!("jmp\t{top}"));
             self.line(depth, &format!("{end}:"));
         }
+    }
+
+    /// Emit the register-carrying form of a [`distribute_shape`] loop.
+    ///
+    /// The control byte is decremented once and used by the source-0
+    /// `MulAdd`, whose target is the next iteration's control cell. Keeping
+    /// that value in `%dl` across the back edge removes the store→load chain
+    /// the generic rotated loop pays on every iteration.
+    fn emit_distribute(&mut self, stride: i16, sources: usize, cfg: &Config, depth: usize) {
+        let top = self.label();
+        let test = self.label();
+        let done = self.label();
+        let stride32 = i32::from(stride);
+
+        self.line(depth, &format!("jmp\t{test}"));
+        self.align_here(depth);
+        self.line(depth, &format!("{top}:"));
+        self.line(depth, "subb\t$1, %dl");
+
+        // Source 0 is the control cell; its target is the next control.
+        let target = self.alias_cell(stride32);
+        self.line(depth, &format!("movzbl\t{target}, %eax"));
+        self.line(depth, "addb\t%dl, %al");
+        self.line(depth, &format!("movb\t%al, {target}"));
+
+        for source in 1..sources {
+            let source = source as i32;
+            self.line(depth, &format!("movzbl\t{}, %ecx", self.alias_cell(source)));
+            let target = self.alias_cell(stride32 + source);
+            self.line(depth, &format!("addb\t%cl, {target}"));
+        }
+
+        // The value written to the first target is the next control.
+        self.line(depth, "movb\t%al, %dl");
+        for source in 0..sources {
+            self.emit_clear_at(source as i32, cfg, depth);
+        }
+        self.line(depth, &format!("addw\t${stride}, %bx"));
+        self.line(depth, "testb\t%dl, %dl");
+        self.line(depth, &format!("jne\t{top}"));
+        self.line(depth, &format!("jmp\t{done}"));
+
+        self.line(depth, &format!("{test}:"));
+        self.line(depth, &format!("movzbl\t{}, %edx", self.alias_cell(0)));
+        self.line(depth, "testb\t%dl, %dl");
+        self.line(depth, &format!("je\t{done}"));
+        self.line(depth, &format!("jmp\t{top}"));
+        self.line(depth, &format!("{done}:"));
     }
 
     /// Emit the untraced implementation of a scan loop.
@@ -1096,6 +1274,22 @@ impl Generator {
                 Kind::Clear => {
                     let text = format!("movb\t{}, {}", self.zero(), self.cell("%rbx"));
                     self.line(depth, &text);
+                }
+                Kind::GuardedClear(offsets) => {
+                    let skip = self.label();
+                    let text = format!("cmpb\t$0, {}", self.cell("%rbx"));
+                    self.line(depth, &text);
+                    self.line(depth, &format!("je\t{skip}"));
+                    for offset in offsets {
+                        self.emit_clear_at(i32::from(*offset as i16), cfg, depth);
+                    }
+                    let text = format!(
+                        "movb\t{}, {}\t# clear control",
+                        self.zero(),
+                        self.cell("%rbx")
+                    );
+                    self.line(depth, &text);
+                    self.line(depth, &format!("{skip}:"));
                 }
                 Kind::Move(delta) => {
                     self.emit_pointer_step(*delta as i16, cfg, depth);
@@ -1943,6 +2137,49 @@ mod tests {
         assert!(asm.contains("leal\t1(%rbx), %ebx"));
         assert!(asm.contains("andl\t$15, %ebx"));
         assert!(asm.contains("jne\t.Lprogram_0"));
+    }
+
+    #[test]
+    fn recognizes_the_distribute_loop() {
+        // `life`'s hot shape: decrement the control, distribute it into two
+        // neighbours, advance by four.
+        let ops = ir::build("+[-[->>>>+<<<<]>[->>>>+<<<<]>>>],.", &Config::default()).unwrap();
+        let body = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                Kind::Loop(body) => Some(body),
+                _ => None,
+            })
+            .expect("the outer loop survives");
+        assert_eq!(distribute_shape(body), Some((4, 2)));
+    }
+
+    #[test]
+    fn distributes_with_a_register_carried_control() {
+        // Force the aliased-tape path with enough MulAdd targets, then emit the
+        // shape directly. The control must stay in %dl across the back edge.
+        let mut ops = Vec::new();
+        for _ in 0..40 {
+            ops.push(ir::Op::new(Kind::MulAdd(vec![(1, 1)]), 0));
+        }
+        ops.push(ir::Op::new(
+            Kind::Loop(vec![
+                ir::Op::new(Kind::Add(255), 0),
+                ir::Op::new(Kind::MulAdd(vec![(4, 1)]), 0),
+                ir::Op::new(Kind::Move(1), 0),
+                ir::Op::new(Kind::MulAdd(vec![(4, 1)]), 0),
+                ir::Op::new(Kind::Move(3), 0),
+            ]),
+            0,
+        ));
+        ops.push(ir::Op::new(Kind::In, 0));
+
+        let asm = asm_ops(&ops, &Config::default());
+        assert!(asm.contains("subb\t$1, %dl"), "{asm}");
+        assert!(asm.contains("movb\t%al, %dl"), "{asm}");
+        assert!(asm.contains("addw\t$4, %bx"), "{asm}");
+        // The generic rotated loop would decrement the tape cell in memory.
+        assert!(!asm.contains("decb\t(%rbx,%r9)"), "{asm}");
     }
 
     #[test]

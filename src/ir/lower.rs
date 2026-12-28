@@ -243,18 +243,27 @@ fn analyse_lowered(ops: &[Op], cfg: &Config) -> Option<Kind> {
     analyse_linear(ops, cfg)
 }
 
-/// Summarize a body that zeroes the control cell, so the loop runs once.
+/// Summarize a body that is guaranteed to run at most once.
 ///
 /// This covers bodies such as `[[-][-]]` and `[[->+<][-]]`, whose inner loops
-/// have already been lowered, and generalizes the raw `[[-]]` unwrap.
+/// have already been lowered, and generalizes the raw `[[-]]` unwrap. It also
+/// recognizes a counting loop whose only side effects on other cells are
+/// idempotent: `[>>[-]<<-]` clears a different cell and then counts down, so
+/// running the body once is the same as running it to completion, but only
+/// when the control cell was nonzero to begin with.
 fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
     let tape = i64::from(cfg.semantics.tape_cells);
     let mut cur: i64 = 0;
     // Control-cell adds before the clearing op. A `MulAdd` reads the control
     // cell, so these must cancel for it to match the outer loop's `MulAdd`.
     let mut control_before: i64 = 0;
-    let mut clearing: Option<Kind> = None;
+    let mut control_cleared = false;
     let mut after_clearing = false;
+    // Cells other than the control that the body clears. Clearing them is
+    // idempotent, so the loop needs at most one iteration, but the clear must
+    // still be skipped when the control cell starts at zero.
+    let mut guard_clears: Vec<u16> = Vec::new();
+    let mut mul_add: Option<Kind> = None;
 
     for op in ops {
         match &op.kind {
@@ -276,29 +285,28 @@ fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
             }
             Kind::Move(delta) => cur += i64::from(*delta),
             Kind::Clear => {
-                if cur.rem_euclid(tape) != 0 {
-                    // Zeroing an unknown cell is not a constant delta.
-                    return None;
-                }
-                if !after_clearing {
-                    clearing = Some(Kind::Clear);
+                if cur.rem_euclid(tape) == 0 {
+                    control_cleared = true;
                     after_clearing = true;
+                } else {
+                    guard_clears.push(cur.rem_euclid(tape) as u16);
                 }
             }
             Kind::Set(value) => {
-                if cur.rem_euclid(tape) != 0 {
-                    // Setting an unknown cell to a constant is not a constant
-                    // delta either.
-                    return None;
-                }
-                if *value != 0 {
-                    // A non-zero store leaves the loop running, so the body is
-                    // not guaranteed to execute exactly once.
-                    return None;
-                }
-                if !after_clearing {
-                    clearing = Some(Kind::Clear);
+                if cur.rem_euclid(tape) == 0 {
+                    if *value != 0 {
+                        // A non-zero store leaves the loop running, so the body
+                        // is not guaranteed to execute exactly once.
+                        return None;
+                    }
+                    control_cleared = true;
                     after_clearing = true;
+                } else if *value == 0 {
+                    guard_clears.push(cur.rem_euclid(tape) as u16);
+                } else {
+                    // Idempotent, but not a clear: leave the loop intact rather
+                    // than introduce a second guarded-store form.
+                    return None;
                 }
             }
             Kind::MulAdd(targets) => {
@@ -310,6 +318,11 @@ fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
                     // Reads the control cell after it was zeroed: no targets
                     // are written, so this is a no-op.
                     continue;
+                }
+                // A body that also clears another cell is not a plain
+                // `MulAdd`; the clears would have to be guarded separately.
+                if !guard_clears.is_empty() {
+                    return None;
                 }
                 // The inner loop read `v + control_before`; it matches the
                 // outer loop's `MulAdd` only when the earlier adds cancel.
@@ -323,11 +336,12 @@ fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
                 {
                     return None;
                 }
-                clearing = Some(if targets.is_empty() {
+                mul_add = Some(if targets.is_empty() {
                     Kind::Clear
                 } else {
                     Kind::MulAdd(targets.clone())
                 });
+                control_cleared = true;
                 after_clearing = true;
             }
             // I/O is observable, and a surviving loop was not folded. Nest
@@ -338,7 +352,8 @@ fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
             | Kind::In
             | Kind::Loop(_)
             | Kind::Scan { .. }
-            | Kind::TableAdd(_) => {
+            | Kind::TableAdd(_)
+            | Kind::GuardedClear(_) => {
                 return None;
             }
         }
@@ -347,7 +362,36 @@ fn analyse_once(ops: &[Op], cfg: &Config) -> Option<Kind> {
     if cur.rem_euclid(tape) != 0 {
         return None;
     }
-    clearing
+
+    // A `MulAdd` and a separate guarded clear can not be combined: the
+    // `MulAdd` would run once while the clear is conditional on the control.
+    if mul_add.is_some() && !guard_clears.is_empty() {
+        return None;
+    }
+    if let Some(kind) = mul_add {
+        return Some(kind);
+    }
+
+    if control_cleared {
+        if guard_clears.is_empty() {
+            return Some(Kind::Clear);
+        }
+    } else {
+        let step = control_before.rem_euclid(256) as u8;
+        if step.is_multiple_of(2) {
+            // The control cell may never reach zero from some starting values.
+            return None;
+        }
+        if guard_clears.is_empty() {
+            // `[+]`-style: the body only advances the control cell, so the
+            // observable effect is exactly `Clear`.
+            return Some(Kind::Clear);
+        }
+    }
+
+    guard_clears.sort_unstable();
+    guard_clears.dedup();
+    Some(Kind::GuardedClear(guard_clears))
 }
 
 /// Linear analysis of a lowered body: constant control step, constant deltas
@@ -366,6 +410,7 @@ fn analyse_linear(ops: &[Op], cfg: &Config) -> Option<Kind> {
             // observable and a surviving loop is not straight-line: none of
             // them is a constant per-iteration contribution.
             Kind::Clear
+            | Kind::GuardedClear(_)
             | Kind::Set(_)
             | Kind::MulAdd(_)
             | Kind::TableAdd(_)
@@ -616,6 +661,17 @@ mod tests {
             ops("[[->+>+<<][-]]"),
             vec![Kind::MulAdd(vec![(1, 1), (2, 1)])]
         );
+    }
+
+    #[test]
+    fn counts_down_with_an_idempotent_side_effect_once() {
+        // `[>>[-]<<-]` clears cell +2 and counts the control cell down. The
+        // clear is idempotent, so the loop needs at most one iteration, but it
+        // must still be skipped when the control cell starts at zero.
+        assert_eq!(ops("[>>[-]<<-]"), vec![Kind::GuardedClear(vec![2])]);
+        // A loop whose body reads another cell is not a pure idempotent side
+        // effect and stays a runtime loop.
+        assert!(matches!(ops("+[>>[->+<]<<-]")[1], Kind::Loop(_)));
     }
 
     #[test]

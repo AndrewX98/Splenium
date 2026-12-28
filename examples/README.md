@@ -86,3 +86,51 @@ O O X
 O - X
 You Win!
 ```
+
+## `chess.bf`
+
+A complete two-player chess game in Brainfuck. It renders the board in the
+large ASCII style, alternates white and black, rejects illegal moves, and
+detects check, checkmate and stalemate.
+
+```console
+$ ./BrainFuck @examples/chess.bf chess
+$ ./chess
+```
+
+Moves use coordinate notation, four lowercase characters:
+
+```text
+White: e2e4
+Black: e7e5
+White: g1f3
+```
+
+Promotion is written with a fifth character: `b7a8q`, `b7a8r`, `b7a8b` or
+`b7a8n` (queen is the default if it is omitted). Type `q` to quit.
+
+Implemented rules:
+
+- all six piece types and their normal movement and capture rules;
+- pawn double pushes, en passant and promotion;
+- castling, including rights, empty-path, not-in-check and through-check tests;
+- pinned pieces, check evasion and king safety by make/unmake;
+- check, checkmate and stalemate reporting;
+- automatic draws by threefold repetition, the fifty-move rule and
+  insufficient material.
+
+The `.bf` file is generated from `tools/gen_chess.py`; the shipped program is
+pure Brainfuck and does not call a chess library or an interpreter. Regenerate
+it with:
+
+```console
+$ python3 tools/gen_chess.py -o examples/chess.bf
+```
+
+The generator lays out a 64-cell board plus engine workspace, emits a runtime
+move generator, and tests each candidate by making and unmaking the move and
+scanning the king's rays. Repetition detection hashes the position (board,
+side, castling rights and en-passant target) and keeps a 256-ply window of
+those hashes; the fifty-move clock resets on every capture or pawn move. It is
+intentionally a game, not an AI: both sides are controlled by the two players
+at the keyboard.

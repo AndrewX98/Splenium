@@ -71,6 +71,15 @@ pub enum Kind {
     TableAdd(Vec<(u16, Vec<u8>)>),
     /// Zero the current cell (`[-]`, `[+]`, `[+++]`, ...).
     Clear,
+    /// If the current cell is nonzero, zero these cells and the current cell.
+    ///
+    /// The offsets are relative to the current cell and wrap on the tape.
+    /// Produced by a loop whose body only makes idempotent writes to other
+    /// cells and advances the control cell by an odd step, for example
+    /// `[>>[-]<<-]`: running the body once is the same as running it until the
+    /// control cell reaches zero, but the body must not run at all when the
+    /// control cell starts at zero.
+    GuardedClear(Vec<u16>),
     /// Write the current cell to stdout.
     Out,
     /// Write a statically known byte string to stdout.
@@ -100,6 +109,7 @@ impl PartialEq for Kind {
             (Kind::Set(a), Kind::Set(b)) => a == b,
             (Kind::MulAdd(a), Kind::MulAdd(b)) => a == b,
             (Kind::TableAdd(a), Kind::TableAdd(b)) => a == b,
+            (Kind::GuardedClear(a), Kind::GuardedClear(b)) => a == b,
             (Kind::OutConst(a), Kind::OutConst(b)) => a == b,
             (Kind::Clear, Kind::Clear) | (Kind::Out, Kind::Out) | (Kind::In, Kind::In) => true,
             (Kind::Loop(a), Kind::Loop(b)) => {

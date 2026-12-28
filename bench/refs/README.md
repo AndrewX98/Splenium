@@ -118,12 +118,26 @@ Neither is committed; `make refs` is the supported way to obtain them.
 Local run, `--repeat 1`, Ryzen 5 PRO 4650U, Clang 22 / LLVM 22. Wall times
 move with the host; use the targets for a fresh comparison.
 
-One measurement pass fills all three tables; `bench-speed`, `bench-size` and
-`bench-compile` only choose which table to print. Results are cached per
+The tables below are the last recorded 9-case run. The harness now also measures
+`Collatz`, `Counter`, `SelfInt`, `Prime8`, `Life`, `Beer`, `Golden` and
+`numwarp`, so the next full run adds those rows and re-measures under the new
+adaptive sampling mode.
+
+One measurement pass fills all tables; `bench-speed`, `bench-size` and
+`bench-compile` choose the main table, and the speed/size targets also print
+their dispersion or code-size companion and a summary. Results are cached per
 compiler binary, source and machine, so switching targets does not recompile or
 re-run anything. `--rebuild` ignores both the compiled artifacts and the result
 cache; `--reference-timeout` (default 5 s) caps a reference run, and
 `--compile-timeout` (default 60 s) caps a reference build.
+
+The speed table reports the median; a separate dispersion table shows the
+p10–p90 spread, and values within 2% are marked as ties. A `startup` row
+measures the empty program per engine, so sub-millisecond rows can be read as
+code time rather than ELF load. The size section reports both file size and
+executable `PT_LOAD` bytes (code+rodata, excluding libc for dynamically linked
+references). Each section ends with a geomean summary against the best
+reference.
 
 **Speed:**
 
@@ -178,28 +192,48 @@ smallest constant binaries; `-O1` is the fast default. Run
 `python3 bench/refs/standouts.py --mode bench --table all --rebuild` once to
 measure every entry again; afterwards the numbers are cached with the artifacts.
 
-### Getting more accurate numbers
+### Sampling and progress
 
-The default is one warmup run plus `REPEAT` timed runs per program. Progress
-goes to stderr as `[case/total] case: step`, and each finished case prints the
-elapsed time and an ETA for the whole run.
+The official run is adaptive: the first timed execution decides the sample
+budget for that measurement.
 
-```sh
-make bench REPEAT=9 ARGS=--refresh      # median of 9 fresh runs
-make bench-speed REPEAT=9 ARGS=--refresh
+| first run | samples |
+|---|---:|
+| over 10 s | 3 |
+| 5–10 s | 5 |
+| 2–5 s | 10 |
+| under 2 s | 20 |
+
+Progress goes to stderr as a bar with the overall percentage, elapsed time and
+an ETA, for example:
+
+```text
+[========            ]  42% standouts: mandelbrot: ours -O1: running  (elapsed 12s, ETA 17s)
 ```
 
-- `REPEAT=N` changes the result-cache key, so it always takes fresh samples.
-- `ARGS=--refresh` re-runs the programs but reuses compiled binaries.
-  `--rebuild` recompiles everything as well (needed to re-measure compile time).
-- `--only loop,move` limits a run to named cases while tuning.
-- The cache key includes the compiler SHA-256, source content, machine and
-  repeat count, so a number can never come from another build.
+```sh
+make bench                              # official adaptive sampling
+make bench ARGS="--repeat 9 --refresh"  # fixed 9 fresh samples
+make bench-quick                        # one sample per measurement
+```
+
+- `--repeat N` uses a fixed sample count and changes the result-cache key.
+- Omitting `--repeat` uses the adaptive budget, which has its own cache key.
+- `ARGS="--refresh"` re-runs the programs but reuses compiled binaries.
+  `ARGS="--rebuild"` recompiles everything as well (needed to re-measure compile time).
+- `ARGS="--only loop,move"` limits a run to named cases while tuning.
+- The first line of output is the host/toolchain environment, also written to
+  `.work/bench/environment.json`: CPU, cores, kernel, clang, governor and load.
+- Our compile time is the best of up to three runs; a compile already at or
+  above 2 s is kept single-shot so a deep `-O2` fold does not dominate the run.
+- The cache key includes the compiler SHA-256, source content, machine,
+  sampling mode and environment key, so a number can never come from another
+  build or a changed toolchain.
 
 For lower variance, pin the benchmark to one core and raise its priority:
 
 ```sh
-taskset -c 2 nice -n -20 make bench REPEAT=9 ARGS=--refresh
+taskset -c 2 nice -n -20 make bench
 ```
 
 On a laptop, use the performance governor and AC power:

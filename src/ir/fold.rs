@@ -31,9 +31,14 @@ use crate::config::{Config, OptLevel};
 
 /// Steps allowed under `-O1`: enough for the constant programs we see (the
 /// largest, `bench/fold.bf`, needs well under this), while bounding the wasted
-/// work on programs that cannot be folded to roughly 50 ms. Expensive
+/// work on programs that cannot be folded to roughly 100 ms. Expensive
 /// whole-program proofs belong to `-O2`.
-const O1_STEPS: u64 = 10_000_000;
+///
+/// `golden` needs between 30 M and 40 M steps after the scan-shape revert; it sits
+/// its 38-byte output makes the extra evaluation pay for itself many times
+/// over. The ceiling stays far below the programs whose proofs only finish
+/// under `-O2` (hundreds of millions of steps), so they still fall back quickly.
+const O1_STEPS: u64 = 40_000_000;
 /// Steps allowed under `-O2`: large enough to finish computations like
 /// `mandelbrot` (2.58×10⁹ executed ops) at the cost of a slower compile.
 const O2_STEPS: u64 = 3_000_000_000;
@@ -178,6 +183,7 @@ enum Inst<'a> {
     Move(u16),
     Set(u8),
     Clear,
+    GuardedClear(&'a [u16]),
     MulAdd(&'a [(u16, u8)]),
     Out,
     OutConst(&'a [u8]),
@@ -213,6 +219,7 @@ fn compile_into<'a>(ops: &'a [Op], code: &mut Vec<Inst<'a>>) {
             Kind::Move(delta) => code.push(Inst::Move(*delta)),
             Kind::Set(value) => code.push(Inst::Set(*value)),
             Kind::Clear => code.push(Inst::Clear),
+            Kind::GuardedClear(offsets) => code.push(Inst::GuardedClear(offsets)),
             Kind::MulAdd(moves) => code.push(Inst::MulAdd(moves)),
             Kind::TableAdd(_) => unreachable!("folding skips table-summarized programs"),
             Kind::Out => code.push(Inst::Out),
@@ -309,6 +316,15 @@ fn run(code: &[Inst<'_>], cfg: &Config, step_budget: u64, deadline: Duration) ->
             }
             Inst::Set(value) => cells[ptr] = *value,
             Inst::Clear => cells[ptr] = 0,
+            Inst::GuardedClear(offsets) => {
+                if cells[ptr] != 0 {
+                    for &offset in *offsets {
+                        let index = (ptr + usize::from(offset)) & mask;
+                        cells[index] = 0;
+                    }
+                    cells[ptr] = 0;
+                }
+            }
             Inst::MulAdd(moves) => {
                 let value = cells[ptr];
                 // Every target reads the original control value; the control
@@ -493,6 +509,15 @@ impl ReferenceSimulator {
             }
             Kind::Set(value) => self.cells[self.ptr] = *value,
             Kind::Clear => self.cells[self.ptr] = 0,
+            Kind::GuardedClear(offsets) => {
+                if self.cell() != 0 {
+                    for offset in offsets {
+                        let index = (self.ptr + usize::from(*offset)) & self.mask;
+                        self.cells[index] = 0;
+                    }
+                    self.cells[self.ptr] = 0;
+                }
+            }
             Kind::MulAdd(moves) => {
                 let value = self.cell();
                 for (offset, factor) in moves {
@@ -660,11 +685,14 @@ mod tests {
         ]
     }
 
-    /// A terminating program that needs ~13M ticks: more than `O1_STEPS` but far
-    /// below `O2_STEPS`. Three nested counters (200 × 160 × 200) make the cost
-    /// predictable, and the trailing `A` gives the fold an output byte.
+    /// A terminating program that needs more ticks than `O1_STEPS` but far
+    /// below `O2_STEPS`. Two passes of the three nested counters
+    /// (255 × 255 × 255) make the cost predictable, and each pass ends with an
+    /// `A` output byte.
     fn proof_longer_than_o1() -> Vec<Op> {
-        nested_counter(200, 160, 200)
+        let mut program = nested_counter(255, 255, 255);
+        program.extend(nested_counter(255, 255, 255));
+        program
     }
 
     #[test]
@@ -685,11 +713,11 @@ mod tests {
         assert_eq!(
             kinds(&folded),
             kinds(&program),
-            "the O1 step budget must not prove a ~13M-step program"
+            "the O1 step budget must not prove a program larger than its budget"
         );
 
         let folded = Fold::default().run(program, &o2);
-        assert_eq!(kinds(&folded), vec![Kind::OutConst(vec![b'A'])]);
+        assert_eq!(kinds(&folded), vec![Kind::OutConst(vec![b'A', b'A'])]);
     }
 
     #[test]
@@ -697,7 +725,7 @@ mod tests {
         // `mandelbrot` needs ~2.58e9 steps and ~11 s on the reference host, so
         // the step budget must be what stops a proof, with the deadline well
         // above the time the budget actually takes.
-        assert!(O2_STEPS > O1_STEPS);
+        const { assert!(O2_STEPS > O1_STEPS) };
         assert!(
             O2_DEADLINE >= Duration::from_secs(30),
             "the O2 deadline must not pre-empt a proof that fits the step budget"

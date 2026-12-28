@@ -206,13 +206,13 @@ def measure(
 
 def percent(new: float, old: float) -> str:
     if old == 0:
-        return "—"
+        return "-"
     return f"{(new - old) / old * 100:+.1f}%"
 
 
 def cell(value: float, digits: int = 2) -> str:
     if value != value:  # NaN
-        return "—"
+        return "-"
     if value >= 1000:
         return f"{value:,.0f}"
     return f"{value:.{digits}f}"
@@ -233,12 +233,12 @@ def render(
         for case in cases:
             row = cand.get(case.name, {})
             if "error" in row:
-                lines.append(f"| {case.name} | — | — | — | — |")
+                lines.append(f"| {case.name} | - | - | - | - |")
                 continue
             run = (
                 f"{row['run_s'] * 1000:.2f}"
                 if case.run and "run_s" in row
-                else "—"
+                else "-"
             )
             lines.append(
                 f"| {case.name} | {row['ops']} | {row['size']} | "
@@ -257,7 +257,7 @@ def render(
             b = base.get(case.name, {})
             c = cand.get(case.name, {})
             if "error" in b or "error" in c:
-                lines.append(f"| {case.name} | error | error | — | — | — | — |")
+                lines.append(f"| {case.name} | error | error | - | - | - | - |")
                 continue
             ops = f"{b['ops']}→{c['ops']}"
             size = f"{b['size']}→{c['size']}"
@@ -270,13 +270,13 @@ def render(
                 if b["run_s"] > 0 and c["run_s"] == c["run_s"]:
                     speedup = f"{b['run_s'] / c['run_s']:.2f}x"
                 else:
-                    speedup = "—"
+                    speedup = "-"
                 if b.get("stdout_sha256") != c.get("stdout_sha256"):
                     matched = False
                     speedup += " MISMATCH"
             else:
-                run = "—"
-                speedup = "—"
+                run = "-"
+                speedup = "-"
             lines.append(
                 f"| {case.name} | {ops} | {size} | {dsize} | {compile_ms} | "
                 f"{run} | {speedup} |"
@@ -287,8 +287,8 @@ def render(
     cand_size = sum(r.get("size", 0) for r in cand.values())
     if base is not None:
         lines.append(
-            f"| **total** | — | {base_size}→{cand_size} | "
-            f"{percent(cand_size, base_size)} | — | — | — |"
+            f"| **total** | - | {base_size}→{cand_size} | "
+            f"{percent(cand_size, base_size)} | - | - | - |"
         )
         speeds = []
         for case in cases:
@@ -346,6 +346,11 @@ def main() -> int:
     parser.add_argument("--markdown", default=None, help="write the table here")
     parser.add_argument("--only", default=None, help="comma-separated case names")
     parser.add_argument("--quick", action="store_true", help="one repetition each")
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="do not print the markdown table (used by the history recorder)",
+    )
 
     # `--opt -O2` reads to argparse as an option with no value, because `-O2`
     # itself starts with a dash. Join the pair before parsing.
@@ -392,7 +397,8 @@ def main() -> int:
             base = measure(baseline, options, base_dir, cases, fallback_opt=fallback)
 
     table, matched = render(base, cand, options, cases)
-    print(table)
+    if not options.quiet:
+        print(table)
 
     payload = {
         "candidate": options.candidate,
