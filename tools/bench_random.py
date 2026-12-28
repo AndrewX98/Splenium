@@ -329,8 +329,25 @@ def summarize(
         )
 
 
+def row_best(row: dict) -> tuple[float | None, list[str]]:
+    """Return (fastest_ms, engine_keys within 2% of it) for one case."""
+    times = {
+        key: result["ms"]
+        for key, result in row["results"].items()
+        if result.get("status") == "ok"
+    }
+    if not times:
+        return None, []
+    best = min(times.values())
+    winners = [key for key, value in times.items() if value <= best * 1.02]
+    return best, winners
+
+
 def print_verbose(engines: list[Engine], rows: list[dict]) -> None:
+    labels = {engine.key: engine.label for engine in engines}
     for index, row in enumerate(rows, 1):
+        best, winners = row_best(row)
+        winner_text = ", ".join(labels[key] for key in winners if key in labels) or "-"
         cells = []
         for engine in engines:
             result = row["results"].get(engine.key)
@@ -340,7 +357,59 @@ def print_verbose(engines: list[Engine], rows: list[dict]) -> None:
                 cells.append(f"{engine.label}={result['ms']:.3f}ms")
             else:
                 cells.append(f"{engine.label}={result['status']}")
-        print(f"case {index:3d} len {row['length']:4d}: " + "  ".join(cells))
+        best_text = "-" if best is None else f"{best:.3f}ms"
+        print(
+            f"case {index:3d} len {row['length']:4d} best={winner_text} ({best_text}): "
+            + "  ".join(cells)
+        )
+
+
+def print_non_wins(
+    engines: list[Engine], rows: list[dict], show_programs: bool
+) -> None:
+    labels = {engine.key: engine.label for engine in engines}
+    ours_keys = [engine.key for engine in engines if engine.kind == "ours"]
+    if not ours_keys:
+        return
+    losses: list[tuple[int, dict, float, float, str]] = []
+    for index, row in enumerate(rows, 1):
+        best, winners = row_best(row)
+        if best is None:
+            continue
+        ours_times = [
+            row["results"][key]["ms"]
+            for key in ours_keys
+            if key in row["results"] and row["results"][key].get("status") == "ok"
+        ]
+        if not ours_times:
+            continue
+        ours_best = min(ours_times)
+        if ours_best > best * 1.02:
+            best_label = ", ".join(labels[key] for key in winners if key in labels)
+            losses.append((index, row, best, ours_best, best_label))
+
+    total = sum(1 for row in rows if row_best(row)[0] is not None)
+    print(
+        f"individual cases: ours within 2% of per-case best on "
+        f"{total - len(losses)}/{total}; slower by >2% on {len(losses)}"
+    )
+    for index, row, best, ours_best, best_label in losses:
+        parts = []
+        for engine in engines:
+            result = row["results"].get(engine.key)
+            if result is None:
+                continue
+            if result.get("status") == "ok":
+                parts.append(f"{engine.label}={result['ms']:.3f}ms")
+            else:
+                parts.append(f"{engine.label}={result['status']}")
+        print(
+            f"  case {index:3d} attempt {row['attempt']:4d}: best {best_label} "
+            f"{best:.3f}ms vs ours {ours_best:.3f}ms ({ours_best / best:.2f}x) | "
+            + " ".join(parts)
+        )
+        if show_programs:
+            print(f"    program: {row['program']!r}")
 
 
 def main() -> int:
@@ -372,6 +441,16 @@ def main() -> int:
         help="allow ',' in generated programs (reference EOF semantics differ)",
     )
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument(
+        "--list-non-wins",
+        action="store_true",
+        help="list cases where ours is more than 2%% slower than the per-case best",
+    )
+    parser.add_argument(
+        "--show-programs",
+        action="store_true",
+        help="with --list-non-wins, print the losing program source",
+    )
     parser.add_argument("--save-dir", help="keep generated sources and binaries here")
     args = parser.parse_args()
 
@@ -527,15 +606,6 @@ def main() -> int:
                     "results": row_results,
                 }
             )
-            if args.verbose:
-                print(
-                    f"case {len(rows):3d} attempt {attempts_total:4d}: "
-                    f"len {len(program):4d}, "
-                    + " ".join(
-                        f"{engine.label}={row_results.get(engine.key, {}).get('status', 'skipped')}"
-                        for engine in engines
-                    )
-                )
 
     finally:
         if tmp is not None:
@@ -544,6 +614,8 @@ def main() -> int:
     if args.verbose:
         print_verbose(engines, rows)
     summarize(engines, rows, args.seed, attempts_total, skipped_timeout, skipped_compile)
+    if args.list_non_wins or args.verbose:
+        print_non_wins(engines, rows, args.show_programs)
     return 0
 
 
