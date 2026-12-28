@@ -1,4 +1,4 @@
-# Lane 02 — IR fusion and peephole
+# Lane 02 - IR fusion and peephole
 
 **Owned files:** `src/ir/lower.rs`, `src/ir/opt.rs` (including their test
 modules), `docs/optimizations/results/02-ir.md`.

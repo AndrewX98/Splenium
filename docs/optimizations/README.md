@@ -139,8 +139,8 @@ cargo build --release && cp target/release/Splenium /tmp/bf-before
 | fold | 17 | 1040 | 11.6 | 7.2 | folding-heavy |
 | loop | 21 | 1056 | 11.7 | 379.8 | 10^8 non-foldable iterations |
 | move | 6 | 920 | 9.8 | 54.3 | pointer movement, even-step loop |
-| tictactoe | 2769 | 26,848 | 19.8 | — | compile-only |
-| a134393 | 1955 | 23,488 | 21.9 | — | compile-only |
+| tictactoe | 2769 | 26,848 | 19.8 | - | compile-only |
+| a134393 | 1955 | 23,488 | 21.9 | - | compile-only |
 
 Host compiler: `target/release/Splenium` = **632,072 B**.
 
@@ -186,7 +186,7 @@ These are the concrete issues the plan addresses or documents:
 Every lane writes `docs/optimizations/results/<lane>.md`:
 
 ```md
-# Lane NN — <name>
+# Lane NN - <name>
 
 Base commit: <sha>
 Candidate commit: <sha or "working tree">

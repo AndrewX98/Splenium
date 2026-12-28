@@ -203,7 +203,7 @@ generated code (robustness only).
 Paths below are relative to `bench/refs/.work/src/`, which is gitignored. The
 pins are in `bench/refs/compare.py` and `bench/refs/README.md`.
 
-### 3.1 `bf-llvm` — C++ → LLVM IR
+### 3.1 `bf-llvm` - C++ → LLVM IR
 
 | # | Technique | Where | Mechanism |
 |---|---|---|---|
@@ -224,7 +224,7 @@ This is why `long` improves (SROA scalarizes the alloca) and why `loop` vanishes
 
 Runtime: libc `getchar`/`putchar`, fixed 30,000-cell tape, emits textual IR only.
 
-### 3.2 `esotope-bfc` — Rust port of the classic optimizer → C
+### 3.2 `esotope-bfc` - Rust port of the classic optimizer → C
 
 Pass order (`esotope/src/compiler.rs:33-48`):
 
@@ -271,7 +271,7 @@ flatten → finite_sim → simple_loop → initial_memory → propagate
 Runtime: C output, stdio `fgetc`/`fputc`/`fwrite` with `fflush` before reads,
 used-cell-sized tape, optional C variables per cell, `--lower-to-vars`.
 
-### 3.3 `bfoptimization` — Python IR → C
+### 3.3 `bfoptimization` - Python IR → C
 
 Pass order (`bfopt/optimizr.py:39-41`):
 
@@ -289,7 +289,7 @@ clearloop → copyloop → multiloop → offsetops → contract → scanloop
 | O6 | Multiply loop | `opt/multiloop.py:4-83` | arbitrary coefficients → `Mul(off, factor)` |
 | O7 | Operation offsets | `opt/offsetops.py:4-69` | attach current pointer offset to each arithmetic/I/O op; one trailing move |
 | O8 | **Scan loop** | `opt/scanloop.py:4-22`, `ir.py:53-54` | `[<]`/`[>]` → `memrchr`/`memchr` |
-| O9 | Constant folding | — | none; delegates to C compiler, benchmark uses `gcc -O0` |
+| O9 | Constant folding | - | none; delegates to C compiler, benchmark uses `gcc -O0` |
 
 The canonical written list is the author's blog post "Optimizing Brainfuck"
 (2015): IR, contraction, clear loops, copy loops, multiplication loops, scan
@@ -299,13 +299,13 @@ Runtime: fixed `unsigned char mem[65536]`, libc `getchar`/`putchar`, `gcc -O0`.
 
 ### 3.4 Other prior art worth mining
 
-- **`bfc` (Wilfred)** — offsets in IR, write reordering for locality, loop
+- **`bfc` (Wilfred)** - offsets in IR, write reordering for locality, loop
   simplification, cell-bounds analysis, speculative execution with a step cap,
   partial loop evaluation, next-mutation DCE.
   <https://bfc.wilfred.me.uk/docs/optimisations>
-- **`awib`** — contraction, cancellation, `[-]`→SET, dead-loop removal,
+- **`awib`** - contraction, cancellation, `[-]`→SET, dead-loop removal,
   copy/multiply loops. <https://github.com/matslina/awib>
-- **`BFC-10000`** — LLVM `memset` for repeated sets, mul loops.
+- **`BFC-10000`** - LLVM `memset` for repeated sets, mul loops.
   <https://github.com/JakuJ/BFC-10000>
 - Superoptimization: Massalin 1987, LENS 2016, Souper 2017 (see §10).
 
@@ -376,7 +376,7 @@ dead-computation elimination, not faster loops.
 
 ### 5.2 Why `long` is a scalarization comparison
 
-`long.ll` still contains `Loop`, `Loop8`, `Loop21`, `Loop27` and their exits —
+`long.ll` still contains `Loop`, `Loop8`, `Loop21`, `Loop27` and their exits -
 four nested loops with loads, stores, phis and branches. The speedup comes from
 LLVM turning the `alloca` into SSA values and optimizing the scalar arithmetic,
 not from folding the program away. A BF-specific scalarizer can reproduce this
@@ -401,7 +401,7 @@ without LLVM.
 |---|---|---|---|---|
 | G1 | `OutConst` + bounded IR partial evaluation | esotope `finite_sim.rs` | `loop`→startup, `fold`/`hello`→0, constant prefixes | M |
 | G2 | Dead-computation elimination for no-output programs | bf-llvm via LLVM DCE | `loop` 367→~0.2 ms | S–M |
-| G3 | Bottom-up loop folding | — (our `lower.rs:175` blocks it) | exposes nested `long`/`loop` structure; large | S |
+| G3 | Bottom-up loop folding | - (our `lower.rs:175` blocks it) | exposes nested `long`/`loop` structure; large | S |
 | G4 | GCD/even-step loop closure | esotope `simple_loop.rs:156-194` | folds even-step loops; prerequisite for `loop` without simulation | M |
 | G5 | Static-offset scalarization + hot-cell registers | bf-llvm via SROA | `long` 3–10×, mandelbrot 1.3–2× | H |
 | G6 | Scan-loop lowering (`[>]`, `[<]`, `[>>]`) | esotope `SeekMemory`, bfopt `memchr` | dbfi ~3×, mandelbrot scans | S–M |
@@ -429,7 +429,7 @@ Effort: S = hours, M = a day or two, H = multi-day.
 The order is chosen so each phase is independently shippable, testable and
 measurable. Do not skip phase 0.
 
-### Phase 0 — lock the baseline (do first)
+### Phase 0 - lock the baseline (do first)
 
 - Add every roadmap benchmark to `bench/` with deterministic output hashes:
   `loop`, `long`, `fold`, `mandelbrot`, `sierpinski`, `cat`, `dbfi`, plus a
@@ -440,7 +440,7 @@ measurable. Do not skip phase 0.
   with a no-regression threshold.
 - Acceptance: a single command reproduces the table in §5.
 
-### Phase 1 — cheap, large, low-risk (target: `loop` gone, `fold` gone)
+### Phase 1 - cheap, large, low-risk (target: `loop` gone, `fold` gone)
 
 1. **Add `Kind::OutConst(Vec<u8>)`** (`src/ir/mod.rs`), update `count`,
    `io_usage`, peephole and `emit_ops`. Backend emits one `.rodata` blob and a
@@ -462,7 +462,7 @@ measurable. Do not skip phase 0.
 Acceptance: `loop` ≈ startup; `fold` ≈ startup; `sierpinski`/`dbfi` improve;
 all differential tests and output hashes pass; `-O0` unchanged.
 
-### Phase 2 — partial evaluation (target: `long` and constant prefixes)
+### Phase 2 - partial evaluation (target: `long` and constant prefixes)
 
 6. **IR-level finite simulator** modeled on `esotope/src/opt/finite_sim.rs`:
    operate on `Kind` so `MulAdd`/`Clear` cost O(1); state is
@@ -484,7 +484,7 @@ Acceptance: `long` and `fold` collapse or drop to blob writes at `-O2` within a
 documented compile-time budget; a program exceeding the budget is byte-identical
 to before; non-terminating programs still diverge.
 
-### Phase 3 — win even without folding (target: `long` without `-O2`)
+### Phase 3 - win even without folding (target: `long` without `-O2`)
 
 11. **Static-offset IR.** Preserve the offset `flush` already computes; emit
     `AddAt/SetAt/ClearAt/OutAt/InAt/MulAddAt/Move` instead of interleaved
@@ -503,7 +503,7 @@ Acceptance: `long` improves 3× or more with `-O1` and no folding; `mandelbrot`
 improves without changing output; register pressure does not regress small
 programs.
 
-### Phase 4 — global optimization quality (target: close the remaining gap)
+### Phase 4 - global optimization quality (target: close the remaining gap)
 
 15. Effect summaries + seek-lane alias oracle + pointer congruence.
 16. Constant/modular range propagation and branch elimination.
@@ -515,7 +515,7 @@ programs.
 Acceptance: each pass is local, fuzz-verified against `-O0`, and only lands if
 the ledger shows a win or a clear size reduction.
 
-### Phase 5 — runtime and long tail
+### Phase 5 - runtime and long tail
 
 21. Specialize `,[.,]`/`+[,.]` into a buffered `memchr`-based copy that stops at
     NUL/EOF.
@@ -526,7 +526,7 @@ the ledger shows a win or a clear size reduction.
     not speed.
 25. Superoptimizer for 3–8 op straight-line blocks, exact verification first.
 
-### Phase 6 — measure and publish
+### Phase 6 - measure and publish
 
 - Re-run `make bench` and record the result in the change description.
 - Extend `bench/refs/compare.py` with `fold`, `dbfi`, and a scan-heavy case.

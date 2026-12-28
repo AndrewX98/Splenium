@@ -1,4 +1,4 @@
-# Lane 03 — robustness and CLI fixes: result
+# Lane 03 - robustness and CLI fixes: result
 
 Machine: `3da7a6cd912ec08f` (from `tools/bench_history.py`).
 Base commit: `f7204c2681ac` (`lane/03-robustness`).

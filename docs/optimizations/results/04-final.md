@@ -1,9 +1,9 @@
-# Lane 04 — versioned measurement and documentation
+# Lane 04 - versioned measurement and documentation
 
 Final merged commit: `54b703de31d3` (lanes 01–03 plus the lane 05 compiler
 profile). Harness commit: `c7df27a` (the lane 04 tool/Makefile changes).
 Compiler: `target/release/Splenium`  Flags: `-O1`
-Machine: `3da7a6cd912ec08f` — AMD Ryzen 5 PRO 4650U with Radeon Graphics,
+Machine: `3da7a6cd912ec08f` - AMD Ryzen 5 PRO 4650U with Radeon Graphics,
 Linux 7.0.10-2-cachyos, 12 cores, `rustc 1.99.0-nightly (0e29c21d9 2026-07-21)`,
 GNU binutils 2.46.0.
 
@@ -36,8 +36,8 @@ the final merged record. Every output hash matches (`check = ok`):
 | fold | 1040→832 | -20.0% | 17→17 | 4.48→4.45 | 0.99x |
 | loop | 1056→840 | -20.5% | 21→21 | 383.66→365.75 | 0.95x |
 | move | 920→760 | -17.4% | 6→6 | 43.27→28.01 | 0.65x |
-| tictactoe | 26,848→17,088 | -36.4% | 2769→2769 | — | — |
-| a134393 | 23,488→14,864 | -36.7% | 1955→1955 | — | — |
+| tictactoe | 26,848→17,088 | -36.4% | 2769→2769 | - | - |
+| a134393 | 23,488→14,864 | -36.7% | 1955→1955 | - | - |
 
 - Total generated size over the 11 common cases:
   **59,408 → 39,760 B (-33.1%)**.

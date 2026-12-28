@@ -1,4 +1,4 @@
-# Lane 03 — robustness and CLI fixes
+# Lane 03 - robustness and CLI fixes
 
 **Owned files:** `src/ir/parse.rs`, `src/ir/mod.rs` (only the `MAX_DEPTH`
 re-export), `src/lib.rs`, `src/cli.rs`, `tests/cli.rs`,

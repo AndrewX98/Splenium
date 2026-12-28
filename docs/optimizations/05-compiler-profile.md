@@ -1,4 +1,4 @@
-# Lane 05 — compiler build profile (optional)
+# Lane 05 - compiler build profile (optional)
 
 **Owned files:** `Cargo.toml`, `docs/optimizations/results/05-profile.md`.
 
@@ -69,7 +69,7 @@ python3 tools/bench_history.py compare \
 ```
 
 Every generated size in the comparison must be `+0.0%`; run-time differences
-should be noise. If generated sizes move, the profile change is not the cause —
+should be noise. If generated sizes move, the profile change is not the cause -
 investigate before reporting.
 
 ## Validation

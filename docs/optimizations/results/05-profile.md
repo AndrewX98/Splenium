@@ -1,9 +1,9 @@
-# Lane 05 — compiler build profile
+# Lane 05 - compiler build profile
 
 Base commit: `396e0f7` (`lane/05-profile` branch point, after lanes 01–03)
 Candidate commit: working tree on `lane/05-profile` (recorded in the branch commit)
 Compiler: `target/release/Splenium`  Flags: `-O1`
-Machine: `3da7a6cd912ec08f` — AMD Ryzen 5 PRO 4650U, rustc 1.99.0-nightly
+Machine: `3da7a6cd912ec08f` - AMD Ryzen 5 PRO 4650U, rustc 1.99.0-nightly
 (`0e29c21d9 2026-07-21`), GNU binutils 2.46.0
 
 ## Change
@@ -23,13 +23,13 @@ source changes; only how the *host* compiler is linked changes. `panic =
 "abort"` was accepted by the toolchain: `cargo test --release --tests` passes
 without a panic-strategy warning, so the line was kept.
 
-## Before / after — host compiler
+## Before / after - host compiler
 
 | configuration | size (B) | Δ vs default | cold build (s) | warm build (s) |
 |---------------|---------:|-------------:|---------------:|---------------:|
-| default release (before) | 639,968 | — | 1.251 | 0.287 |
-| `lto="thin"`, cgu=1, strip | 475,216 | -25.7% | — | — |
-| `lto="fat"`, cgu=1, strip | 447,088 | -30.1% | — | — |
+| default release (before) | 639,968 | - | 1.251 | 0.287 |
+| `lto="thin"`, cgu=1, strip | 475,216 | -25.7% | - | - |
+| `lto="fat"`, cgu=1, strip | 447,088 | -30.1% | - | - |
 | `lto="thin"`, cgu=1, strip, abort | 460,000 | -28.1% | 5.927 | 4.885 |
 | **`lto="fat"`, cgu=1, strip, abort (kept)** | **432,200** | **-32.5%** | **7.025** | **5.898** |
 
@@ -47,7 +47,7 @@ without a panic-strategy warning, so the line was kept.
   lane's goal. Both variants clear the 20% target.
 - `panic = "abort"` saves a further 14,888 B (3.3%) on the fat build.
 
-## Generated programs — unchanged
+## Generated programs - unchanged
 
 `python3 tools/bench_history.py compare` of the two ledger records:
 
@@ -62,8 +62,8 @@ without a panic-strategy warning, so the line was kept.
 | fold | 832→832 | +0.0% | 17→17 | 4.47→5.17 | 1.16x | ok |
 | loop | 840→840 | +0.0% | 21→21 | 366.13→365.31 | 1.00x | ok |
 | move | 760→760 | +0.0% | 6→6 | 28.05→33.42 | 1.19x | ok |
-| tictactoe | 17088→17088 | +0.0% | 2769→2769 | — | — | — |
-| a134393 | 14864→14864 | +0.0% | 1955→1955 | — | — | — |
+| tictactoe | 17088→17088 | +0.0% | 2769→2769 | - | - | - |
+| a134393 | 14864→14864 | +0.0% | 1955→1955 | - | - | - |
 
 Total generated size over 11 cases: **39,760 → 39,760 B (+0.0%)**. Every case is
 `+0.0%` and every op count is identical. Generated-program run-time ratios are
@@ -76,14 +76,14 @@ the host compiler link.
 
 - `cargo fmt --check`: pass
 - `cargo clippy --all-targets -- -D warnings`: pass
-- `cargo test --tests`: pass — 91 lib + 35 CLI + 2 differential
-- `cargo test --release --tests`: pass — 91 lib + 35 CLI + 2 differential
+- `cargo test --tests`: pass - 91 lib + 35 CLI + 2 differential
+- `cargo test --release --tests`: pass - 91 lib + 35 CLI + 2 differential
   (no panic-strategy warning; `panic = "abort"` retained)
 - `python3 tools/fuzz.py --cases 50 --seed 51 --compiler target/release/Splenium`:
-  pass — 42 programs matched, 8 non-terminating skipped
+  pass - 42 programs matched, 8 non-terminating skipped
 - Additional gate from the lane plan:
-  `python3 tools/fuzz.py --cases 100 --seed 11 ...`: pass — 89 matched, 11 skipped;
-  `python3 tools/fuzz.py --cases 50 --seed 12 --tape-cells 32 ...`: pass — 41
+  `python3 tools/fuzz.py --cases 100 --seed 11 ...`: pass - 89 matched, 11 skipped;
+  `python3 tools/fuzz.py --cases 50 --seed 12 --tape-cells 32 ...`: pass - 41
   matched, 14 skipped
 - `target/release/Splenium '+.' /tmp/bf-profile && /tmp/bf-profile | od -An -tu1`:
   compiles and prints `1`

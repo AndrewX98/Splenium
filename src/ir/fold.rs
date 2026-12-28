@@ -2,8 +2,8 @@
 //!
 //! When a program never reads input, its entire observable behaviour is the
 //! bytes it writes to stdout. The pass in this module runs that program on a
-//! deterministic model of the documented semantics — 8-bit wrapping cells, a
-//! power-of-two circular tape and wrapping pointer moves — and, if it finishes
+//! deterministic model of the documented semantics - 8-bit wrapping cells, a
+//! power-of-two circular tape and wrapping pointer moves - and, if it finishes
 //! within the budget, replaces the program with the resulting output:
 //!
 //! * no output at all: an empty program, so codegen emits `_start` + `exit(0)`;
@@ -118,7 +118,7 @@ impl Pass for Fold {
 /// Whether replacing `ops` with a constant blob of `output_len` bytes is a size
 /// win. The estimate is deliberately conservative (8 bytes per IR op plus the
 /// fixed runtime): folding is a runtime win first, but it should not make the
-/// binary bigger. `sierpinski` is the motivating case — 71 ops and 1,440 B of
+/// binary bigger. `sierpinski` is the motivating case - 71 ops and 1,440 B of
 /// code that print 1,744 B, so its output blob would be larger than the code.
 fn smaller_than_code(output_len: usize, ops: &[Op]) -> bool {
     output_len <= 80 + 8 * super::count(ops)

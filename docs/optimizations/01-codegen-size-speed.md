@@ -1,4 +1,4 @@
-# Lane 01 — x86-64 codegen: size and speed
+# Lane 01 - x86-64 codegen: size and speed
 
 **Owned files:** `src/backend/x86_64.rs` (including its `#[cfg(test)]` module),
 `docs/optimizations/results/01-codegen.md`.

@@ -1,4 +1,4 @@
-# Lane 04 — versioned measurement and documentation
+# Lane 04 - versioned measurement and documentation
 
 **Run this lane last**, after merging 01–03 (and 05 if used). It records the
 final, combined numbers and is the only lane that edits the user-facing docs.
@@ -12,9 +12,9 @@ codegen bug, open a separate fix; do not silently change source in this lane.
 
 ## What already exists
 
-- `tools/bench.py` — deterministic corpus runner (compile time, binary size,
+- `tools/bench.py` - deterministic corpus runner (compile time, binary size,
   run time, output hash; `--baseline`, `--candidate`, `--json`, `--markdown`).
-- `tools/bench_history.py` — version ledger:
+- `tools/bench_history.py` - version ledger:
   - `record --label NAME [--ref REF] [--allow-dirty]` builds a commit (using a
     detached worktree for a non-HEAD ref) and writes one JSON record under
     `bench/results/`;

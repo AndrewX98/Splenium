@@ -331,7 +331,7 @@ def format_ms(row: dict) -> str:
 
 def format_size(row: dict) -> str:
     if "error" in row:
-        return "—"
+        return "-"
     return f"{row['size']:,} B"
 
 
@@ -357,7 +357,7 @@ def render(payload: dict) -> str:
         ours = engines.get("ours", {"error": "not run"})
         bf = engines.get("bf-llvm", {"error": "not run"})
         eso = engines.get("esotope", {"error": "not run"})
-        check = case.get("check", "—")
+        check = case.get("check", "-")
         lines.append(
             f"| {case['name']} | {format_ms(ours)} / {format_size(ours)} | "
             f"{format_ms(bf)} / {format_size(bf)} | "

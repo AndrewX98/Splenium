@@ -1,4 +1,4 @@
-//! Splenium — a Brainfuck compiler for x86-64 Linux.
+//! Splenium - a Brainfuck compiler for x86-64 Linux.
 //!
 //! This binary is a thin wrapper: `cli` decides what to do, `pipeline` does it.
 

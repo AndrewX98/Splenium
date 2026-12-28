@@ -1,4 +1,4 @@
-//! Splenium — a Brainfuck compiler for x86-64 Linux.
+//! Splenium - a Brainfuck compiler for x86-64 Linux.
 //!
 //! Takes Brainfuck source, emits x86-64 assembly, assembles it with `as` and
 //! links a freestanding static executable with `ld`.
@@ -18,11 +18,11 @@
 //!
 //! Extension points, in rough order of how often they are needed:
 //!
-//! * **a new optimization** — implement [`ir::Pass`] and add it to
+//! * **a new optimization** - implement [`ir::Pass`] and add it to
 //!   [`ir::passes`];
-//! * **a new target** — implement [`backend::Backend`] and select it in
+//! * **a new target** - implement [`backend::Backend`] and select it in
 //!   [`pipeline::compile`];
-//! * **different runtime semantics** — construct a non-default
+//! * **different runtime semantics** - construct a non-default
 //!   [`config::Semantics`] and pass it in; nothing reads a tape size constant
 //!   of its own.
 

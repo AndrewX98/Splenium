@@ -366,7 +366,7 @@ mod tests {
         assert!(asm.contains("andl\t$7, %eax"));
         assert!(asm.contains("cmpl\t$3, %eax"));
         assert!(asm.contains("call\ttrace_boxed_cell"));
-        // Brackets hug the digits: [1], [12], [255] — no inner padding.
+        // Brackets hug the digits: [1], [12], [255] - no inner padding.
         assert!(asm.contains("movb\t$91, (%rdi)"));
         assert!(asm.contains("movb\t$93, (%rdi)"));
         // The code line keeps its caret.

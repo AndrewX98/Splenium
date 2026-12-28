@@ -19,7 +19,7 @@ $ make test       # cargo test --release
 ```
 
 `target/release/Splenium` is the real artifact; `./Splenium` is a symlink to it,
-so the two can never drift apart. Use whichever is convenient — `./Splenium` just
+so the two can never drift apart. Use whichever is convenient - `./Splenium` just
 matches the usage below. Building directly with `cargo build --release` is equally
 fine; `make` only adds the convenience link.
 
@@ -109,7 +109,7 @@ three, so `255` still lines up with `0` and the brackets never touch a digit.
   must be a power of two, because the window is found by masking the pointer,
   and a page flip happens whenever the pointer leaves it.
 * There is no snapshot before the program starts, so a straight-line program of
-  `N` commands prints `N` snapshots — one after each command, `.` included. A
+  `N` commands prints `N` snapshots - one after each command, `.` included. A
   loop adds one snapshot per test of its condition on top of its body, so a loop
   that runs `m` times prints `m + 1` test snapshots. `-g` builds **unoptimized**
   (like a debug build) so this count matches the source.
@@ -325,7 +325,7 @@ boundaries. It is *not* a proof:
 
 * the reference interpreters in the tests encode the same semantics as the
   compiler (8-bit cells, circular 65,536-cell tape, EOF = 0), so a mistaken
-  *choice* would pass on both sides — only a divergence would be caught;
+  *choice* would pass on both sides - only a divergence would be caught;
 * non-terminating programs, huge tapes and pathological nesting are either
   skipped or untested;
 * only x86-64 Linux is exercised, and the generated code is not run under a
@@ -339,4 +339,4 @@ boundaries. It is *not* a proof:
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).

@@ -73,7 +73,7 @@ $ ./ttt
 ```
 
 Type a number `1`–`9` and press Enter to place an `X`. The program plays `O`,
-prints the board, and starts a new game after every result — it never exits, so
+prints the board, and starts a new game after every result - it never exits, so
 quit with `Ctrl-C`.
 
 The AI is deliberately not unbeatable (the author left losing lines in on

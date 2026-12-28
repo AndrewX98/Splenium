@@ -1,9 +1,9 @@
-# Lane 01 — x86-64 codegen: size and speed
+# Lane 01 - x86-64 codegen: size and speed
 
 Base commit: `f7204c2` (the lane-01 branch point on top of `6e53c6d`)
 Candidate commit: working tree on `lane/01-codegen` (recorded in the branch commit)
 Compiler: `target/release/Splenium`  Flags: `-O1`
-Machine: `3da7a6cd912ec08f` — AMD Ryzen 5 PRO 4650U, rustc 1.99.0-nightly
+Machine: `3da7a6cd912ec08f` - AMD Ryzen 5 PRO 4650U, rustc 1.99.0-nightly
 
 ## Before / after
 
@@ -21,8 +21,8 @@ From `python3 tools/bench_history.py compare` of the two records in
 | fold | 1040→832 | -20.0% | 17→17 | 4.69→4.61 | 0.98x | ok |
 | loop | 1056→840 | -20.5% | 21→21 | 384.90→364.86 | 0.95x | ok |
 | move | 920→760 | -17.4% | 6→6 | 42.75→28.59 | 0.67x | ok |
-| tictactoe | 26848→17088 | -36.4% | 2769→2769 | — | — | — |
-| a134393 | 23488→14864 | -36.7% | 1955→1955 | — | — | — |
+| tictactoe | 26848→17088 | -36.4% | 2769→2769 | - | - | - |
+| a134393 | 23488→14864 | -36.7% | 1955→1955 | - | - | - |
 
 Total generated size over 11 common cases: **59,408 → 39,760 B (-33.1%)**.
 

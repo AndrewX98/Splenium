@@ -17,9 +17,9 @@ pub const DEFAULT_STEP_BUDGET: u64 = 200_000;
 
 /// Execute `source` on the reference model.
 ///
-/// * `Ok(Some(output))` — the program terminated and produced these bytes.
-/// * `Ok(None)` — it was still running after `step_budget` steps.
-/// * `Err(_)` — the brackets do not balance.
+/// * `Ok(Some(output))` - the program terminated and produced these bytes.
+/// * `Ok(None)` - it was still running after `step_budget` steps.
+/// * `Err(_)` - the brackets do not balance.
 pub fn run(
     source: &str,
     input: &[u8],

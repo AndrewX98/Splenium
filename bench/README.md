@@ -33,10 +33,10 @@ programs come from `pablojorge/brainfuck` (MIT); `cases/dbf2c.in` is
 compile-only by the harness. `examples/lostkingdom.bf` is an interactive text
 adventure: it compiles, but it is not part of any batch benchmark.
 
-The cross-reference benchmark (`make bench`) uses larger programs — `mandelbrot`,
+The cross-reference benchmark (`make bench`) uses larger programs - `mandelbrot`,
 `dbfi`, `factor`, `hanoi`, `long`, awib's own 92 KB output, the three `cases/`
 programs, and a set of Cristofani/Tritium programs (`Collatz`, `Counter`,
-`SelfInt`, `Prime8`, `Life`, `Beer`, `Golden`, `numwarp`) — fetched from pinned
+`SelfInt`, `Prime8`, `Life`, `Beer`, `Golden`, `numwarp`) - fetched from pinned
 repositories or vendored here. See [`refs/README.md`](refs/README.md).
 
 `tools/bench.py` is a standalone runner for the local `bench/*.bf` corpus.

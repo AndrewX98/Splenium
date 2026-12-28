@@ -162,10 +162,10 @@ reference.
 | `mandelbrot` | 15,251 B | **6,469 B** | 32,448 B | 32,400 B | 15,872 B ! |
 | `dbfi` | **3,627 B** | **3,627 B** | 16,200 B | 16,120 B | 16,152 B ! |
 | `factor` | **7,430 B** | **7,430 B** | 20,248 B | 20,168 B | 16,240 B ! |
-| `hanoi` | **19,319 B** | **19,319 B** | 32,440 B | 61,072 B ! | — |
+| `hanoi` | **19,319 B** | **19,319 B** | 32,440 B | 61,072 B ! | - |
 | `long` | 769 B | **230 B** | 16,056 B | 16,016 B | 16,096 B |
 | `loop` | **185 B** | **185 B** | 15,832 B | 15,776 B | 15,800 B |
-| `awib-0.4` | **88,584 B** | **88,584 B** | 126,800 B | 147,192 B ! | — |
+| `awib-0.4` | **88,584 B** | **88,584 B** | 126,800 B | 147,192 B ! | - |
 
 `!` marks a reference whose output differs from ours, or whose binary is not a
 valid comparison. `bf-llvm` is nondeterministic on `hanoi` (it writes past its
@@ -184,7 +184,7 @@ valid comparison. `bf-llvm` is nondeterministic on `hanoi` (it writes past its
 | `hanoi` | 79.4 ms | **72.9 ms** | 4.39 s | 8.70 s | 277 ms |
 | `long` | **57.8 ms** | 4.75 s | 103 ms | 111 ms | 169 ms |
 | `loop` | **10.79 ms** | 11.57 ms | 102 ms | 122 ms | 123 ms |
-| `awib-0.4` | **56.7 ms** | 65.6 ms | 33.5 s | 25.8 s | — |
+| `awib-0.4` | **56.7 ms** | 65.6 ms | 33.5 s | 25.8 s | - |
 
 `Tritium` is an interpreter, so it has no compile row. `ours -O2` pays for the
 whole-program fold budget (`mandelbrot` ~9.1 s, `long` ~4.8 s) to produce its
@@ -284,7 +284,7 @@ Numbers move with the host; use the script for a fresh comparison.
 
 | case | ours | bf-llvm | esotope + Clang | output |
 |------|-----:|---------:|----------------:|--------|
-| `mandelbrot` | 1.03 s / 17,032 B | 1.24 s / 32,400 B | exit -11 / — | reference failed |
+| `mandelbrot` | 1.03 s / 17,032 B | 1.24 s / 32,400 B | exit -11 / - | reference failed |
 | `sierpinski` | 359.5 µs / 1,440 B | 922.9 µs / 16,016 B | 1.15 ms / 16,088 B | ok |
 | `long` | 378.95 ms / 1,320 B | **32.36 ms** / 16,016 B | 746.71 ms / 16,096 B | ok |
 | `cat` (1 MiB) | **3.41 ms** / 936 B | 13.35 ms / 16,016 B | 455.02 ms / 16,208 B | ok |
