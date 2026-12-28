@@ -53,7 +53,7 @@ These apply to every lane:
 - Generated programs must behave exactly like `src/interp.rs`. The hard rule is:
   **no output change for any input**, including `--tape-cells=16`, `-O0`, `-O1`
   and tracing.
-- Keep the public library API (`brainfuck::{compile, Request, Config,
+- Keep the public library API (`splenium::{compile, Request, Config,
   Semantics}`) stable unless the brief explicitly says otherwise.
 - Do not add dependencies. The crate is dependency-free on purpose.
 - Do not commit generated binaries, `.s` files, or `__pycache__`.
@@ -70,9 +70,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --tests
 cargo test --release --tests
 cargo build --release
-python3 tools/fuzz.py --cases 100 --seed 11 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 100 --seed 11 --compiler target/release/Splenium
 python3 tools/fuzz.py --cases 50 --seed 12 --tape-cells 32 \
-  --compiler target/release/BrainFuck
+  --compiler target/release/Splenium
 ```
 
 For lanes that touch code generation, also run the full differential suite; it
@@ -116,14 +116,14 @@ For the compact table in the lane result file, the older interface is still
 available:
 
 ```sh
-python3 tools/bench.py --baseline /tmp/bf-before --candidate ./BrainFuck \
+python3 tools/bench.py --baseline /tmp/bf-before --candidate ./Splenium \
   --markdown docs/optimizations/results/lane-XX.md
 ```
 
 If you want a baseline compiler outside the ledger, save it before editing:
 
 ```sh
-cargo build --release && cp target/release/BrainFuck /tmp/bf-before
+cargo build --release && cp target/release/Splenium /tmp/bf-before
 ```
 
 ### Current baseline (`6e53c6d`, `-O1`, this machine)
@@ -142,7 +142,7 @@ cargo build --release && cp target/release/BrainFuck /tmp/bf-before
 | tictactoe | 2769 | 26,848 | 19.8 | — | compile-only |
 | a134393 | 1955 | 23,488 | 21.9 | — | compile-only |
 
-Host compiler: `target/release/BrainFuck` = **632,072 B**.
+Host compiler: `target/release/Splenium` = **632,072 B**.
 
 Some context for the "is it fast / small" question, measured on this tree:
 

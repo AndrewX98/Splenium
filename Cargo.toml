@@ -1,17 +1,17 @@
 [package]
-name = "BrainFuck"
+name = "Splenium"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
 # The library target is snake_case and is what `main.rs` and the tests import.
-# The binary keeps the package name, so the artifact stays `target/release/BrainFuck`.
+# The binary keeps the package name, so the artifact stays `target/release/Splenium`.
 [lib]
-name = "brainfuck"
+name = "splenium"
 path = "src/lib.rs"
 
 [[bin]]
-name = "BrainFuck"
+name = "Splenium"
 path = "src/main.rs"
 
 [dependencies]

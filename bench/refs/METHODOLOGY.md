@@ -23,7 +23,7 @@ built binaries are staged under `bench/refs/.work/build/`; neither is committed.
 
 | engine | role | pin / identity | build and invocation |
 |---|---|---|---|
-| ours | compiler | current checkout; executable SHA-256 | `cargo build --release`; `target/release/BrainFuck -O1`/`-O2` |
+| ours | compiler | current checkout; executable SHA-256 | `cargo build --release`; `target/release/Splenium -O1`/`-O2` |
 | awib | compiler | `matslina/awib` `f9f43a0092b6c4ba77c6d2d9e21db3b3b37cd706` | `make binary`; `@lang_c` output via `clang -O3 -w` |
 | Tritium | interpreter | `rdebath/Brainfuck` `525d346c006ea30dfc847ae3b32ed44d44fa9925` | `make` in `tritium/`; `bfi -b -z` |
 | bf-llvm | compiler | `mrjameshamilton/bf-llvm` `a5eac469f3c267c9e18ad42a9c7592f81417a15f` | CMake/clang++ build; `.ll` via `clang -O3 -w` |

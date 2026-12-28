@@ -4,7 +4,7 @@ A complete inventory of every optimization currently in this compiler, every
 optimization used by the pinned reference compilers, and a prioritized plan to
 make this compiler decisively faster than all of them.
 
-- Repository: `/home/andrew/Files/Code/BrainFuck`
+- Repository: `Splenium`
 - Compiler state: `d4bf0ef` (whole-nest table summaries, shared I/O helpers, aligned tight loops, size-gated scans, deferred pointer folding, constant-trip folding, deep `-O2` fold, ELF trim, aliased tape)
 - References: `bench/refs/.work/src/{bf-llvm,esotope,bfopt}`, pinned in
   [`bench/refs/README.md`](../bench/refs/README.md)

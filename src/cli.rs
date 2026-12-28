@@ -13,10 +13,10 @@ use std::io::Read;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
-BrainFuck - compile Brainfuck to a native x86-64 executable
+Splenium - compile Brainfuck to a native x86-64 executable
 
 USAGE:
-    BrainFuck <code> <out> [-O0|-O1|-O2] [-g] [-S]
+    Splenium <code> <out> [-O0|-O1|-O2] [-g] [-S]
 
 ARGS:
     <code>    Brainfuck source. Quote it for the shell, pass @file.bf to read a
@@ -38,12 +38,12 @@ OPTIONS:
     -h, --help        Show this help
 
 EXAMPLES:
-    BrainFuck '++++++++[>++++++++<-]>+.' hello
+    Splenium '++++++++[>++++++++<-]>+.' hello
     ./hello
 
-    BrainFuck ',[.,]' cat && echo 'hello' | ./cat
+    Splenium ',[.,]' cat && echo 'hello' | ./cat
 
-    BrainFuck '+>+<-.' trace -g   # watch the pointer move, on stderr
+    Splenium '+>+<-.' trace -g   # watch the pointer move, on stderr
 
 SEMANTICS:
     8-bit wrapping cells, 65536-cell circular tape, ',' yields 0 at EOF.
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn reads_a_source_file() {
-        let path = std::env::temp_dir().join(format!("brainfuck-cli-{}.bf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("splenium-cli-{}.bf", std::process::id()));
         std::fs::write(&path, "+++.").unwrap();
 
         let arg = format!("@{}", path.display());

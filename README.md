@@ -1,11 +1,11 @@
-# BrainFuck
+# Splenium
 
 A Brainfuck compiler that emits x86-64 assembly and links it into a native,
 freestanding ELF executable. No interpreter, no libc, no dependencies beyond
 `as` and `ld`.
 
 ```console
-$ ./BrainFuck '++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++.' hello
+$ ./Splenium '++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++.' hello
 hello   46 ops   1504 B
 $ ./hello
 Hello World!
@@ -14,19 +14,19 @@ Hello World!
 ## Build
 
 ```console
-$ make            # cargo build --release, then links ./BrainFuck -> target/release/BrainFuck
+$ make            # cargo build --release, then links ./Splenium -> target/release/Splenium
 $ make test       # cargo test --release
 ```
 
-`target/release/BrainFuck` is the real artifact; `./BrainFuck` is a symlink to it,
-so the two can never drift apart. Use whichever is convenient — `./BrainFuck` just
+`target/release/Splenium` is the real artifact; `./Splenium` is a symlink to it,
+so the two can never drift apart. Use whichever is convenient — `./Splenium` just
 matches the usage below. Building directly with `cargo build --release` is equally
 fine; `make` only adds the convenience link.
 
 ## Usage
 
 ```
-BrainFuck <code> <out> [-O0|-O1|-O2] [-g] [-S]
+Splenium <code> <out> [-O0|-O1|-O2] [-g] [-S]
 
   <code>    Brainfuck source. Quote it for the shell, pass @file.bf to read a
             file, or - to read stdin.
@@ -47,11 +47,11 @@ BrainFuck <code> <out> [-O0|-O1|-O2] [-g] [-S]
 ```
 
 ```console
-$ ./BrainFuck ',[.,]' cat
+$ ./Splenium ',[.,]' cat
 $ printf 'hello' | ./cat
 hello
 
-$ ./BrainFuck @program.bf program -S   # keep program.s next to the binary
+$ ./Splenium @program.bf program -S   # keep program.s next to the binary
 ```
 
 ## Program semantics
@@ -76,7 +76,7 @@ instrumentation routine after every operation and prints its own tape, pointer
 and source position to stderr.
 
 ```console
-$ ./BrainFuck '++[>+++<-]>.' demo -g
+$ ./Splenium '++[>+++<-]>.' demo -g
 demo   11 ops   1744 B
 $ ./demo >out.bin 2>trace.txt
 $ od -An -tu1 out.bin
@@ -282,7 +282,7 @@ How the suite is put together, from cheapest to most convincing:
    so they exercise private functions directly and need no toolchain.
 2. **End-to-end tests** in `tests/cli.rs` are separate crates. Cargo builds the
    real binary first and hands each test its path via
-   `env!("CARGO_BIN_EXE_BrainFuck")`, so the tests drive the same executable you
+   `env!("CARGO_BIN_EXE_Splenium")`, so the tests drive the same executable you
    run: compile source → run the ELF → compare raw stdout bytes. They also check
    that `-O0` and `-O1` produce identical output, and pin the shape of the `-g`
    trace: the pointer track, the current-cell values and the arrow column.

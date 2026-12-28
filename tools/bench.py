@@ -8,7 +8,7 @@ before a change to get a before/after table.
 
 Examples:
     python3 tools/bench.py
-    python3 tools/bench.py --baseline /tmp/before/BrainFuck --candidate ./BrainFuck
+    python3 tools/bench.py --baseline /tmp/before/Splenium --candidate ./Splenium
     python3 tools/bench.py --opt -O0 --quick
 
 Run it from anywhere; corpus paths are resolved relative to the repository.
@@ -336,7 +336,7 @@ def render(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", default="./BrainFuck")
+    parser.add_argument("--candidate", default="./Splenium")
     parser.add_argument("--baseline", default=None)
     parser.add_argument("--opt", default="-O1", choices=["-O0", "-O1", "-O2"])
     parser.add_argument("--compile-repeat", type=int, default=5)
@@ -383,7 +383,7 @@ def main() -> int:
         options.baseline = str(compiler_path(options.baseline))
         baseline = Path(options.baseline)
 
-    with tempfile.TemporaryDirectory(prefix="brainfuck-bench-") as temp:
+    with tempfile.TemporaryDirectory(prefix="splenium-bench-") as temp:
         tempdir = Path(temp)
         cand_dir = tempdir / "cand"
         cand_dir.mkdir()

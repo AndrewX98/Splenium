@@ -6,7 +6,7 @@ OEIS [A134393](https://oeis.org/A134393), the row sums of triangle A134392,
 `a(n) = n(n+1)(n^2 - 3n + 8) / 12`, first hundred terms:
 
 ```console
-$ ./BrainFuck @examples/a134393.bf seq
+$ ./Splenium @examples/a134393.bf seq
 seq   1955 ops   23472 B
 $ ./seq
 1, 3, 8, 20, 45, 91, 168, 288, 465, 715, 1056, 1508, 2093, ...
@@ -38,7 +38,7 @@ Jon Ripley's *Lost Kingdom* v011, a text adventure written in Brainfuck
 benchmark corpus.
 
 ```console
-$ ./BrainFuck @examples/lostkingdom.bf lostkingdom
+$ ./Splenium @examples/lostkingdom.bf lostkingdom
 $ ./lostkingdom
 Lost Kingdom
 (C) Jon Ripley 2004, 2005
@@ -68,7 +68,7 @@ The upstream repository states no licence, so treat this copy as local
 experimentation material and check before redistributing it.
 
 ```console
-$ ./BrainFuck @examples/tictactoe.bf ttt
+$ ./Splenium @examples/tictactoe.bf ttt
 $ ./ttt
 ```
 
@@ -94,7 +94,7 @@ large ASCII style, alternates white and black, rejects illegal moves, and
 detects check, checkmate and stalemate.
 
 ```console
-$ ./BrainFuck @examples/chess.bf chess
+$ ./Splenium @examples/chess.bf chess
 $ ./chess
 ```
 

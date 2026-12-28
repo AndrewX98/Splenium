@@ -5,8 +5,8 @@
 
 mod common;
 
-use brainfuck::ir::MAX_DEPTH;
 use common::{COMPILER, Scratch, compile_in, compile_with, run, toolchain_available};
+use splenium::ir::MAX_DEPTH;
 use std::process::{Command, Stdio};
 
 /// Compile, run, and assert on the exact stdout bytes.

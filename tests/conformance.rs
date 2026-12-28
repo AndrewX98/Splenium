@@ -10,7 +10,7 @@
 //! * a successful program exits 0.
 //!
 //! The expected bytes below are hand-computed from that contract, not captured
-//! from the compiler. Each case is also replayed through `brainfuck::interp`,
+//! from the compiler. Each case is also replayed through `splenium::interp`,
 //! which shares no code with the parser or the optimizer, so a front-end bug
 //! cannot make both sides agree by accident. Every case is compiled at `-O0`,
 //! `-O1` and `-O2`; all three must produce the same bytes, which covers the
@@ -18,8 +18,8 @@
 
 mod common;
 
-use brainfuck::{Semantics, interp};
 use common::{Scratch, compile_with, run, toolchain_available};
+use splenium::{Semantics, interp};
 
 /// One conformance case.
 struct Case {

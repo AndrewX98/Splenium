@@ -30,9 +30,9 @@ jobs:
         run: cargo build --release
 
       - name: Fuzz smoke test
-        run: python3 tools/fuzz.py --cases 50 --compiler target/release/BrainFuck
+        run: python3 tools/fuzz.py --cases 50 --compiler target/release/Splenium
 
       - name: Small-tape fuzz (wrapped loops)
         run: >-
           python3 tools/fuzz.py --cases 20 --tape-cells 32
-          --compiler target/release/BrainFuck
+          --compiler target/release/Splenium

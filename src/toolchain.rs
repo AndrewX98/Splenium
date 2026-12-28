@@ -337,7 +337,7 @@ mod tests {
     fn scratch(tag: &str) -> PathBuf {
         let serial = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "brainfuck-toolchain-{}-{serial}-{tag}",
+            "splenium-toolchain-{}-{serial}-{tag}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create scratch dir");

@@ -2,7 +2,7 @@
 
 Base commit: `396e0f7` (`lane/05-profile` branch point, after lanes 01–03)
 Candidate commit: working tree on `lane/05-profile` (recorded in the branch commit)
-Compiler: `target/release/BrainFuck`  Flags: `-O1`
+Compiler: `target/release/Splenium`  Flags: `-O1`
 Machine: `3da7a6cd912ec08f` — AMD Ryzen 5 PRO 4650U, rustc 1.99.0-nightly
 (`0e29c21d9 2026-07-21`), GNU binutils 2.46.0
 
@@ -79,13 +79,13 @@ the host compiler link.
 - `cargo test --tests`: pass — 91 lib + 35 CLI + 2 differential
 - `cargo test --release --tests`: pass — 91 lib + 35 CLI + 2 differential
   (no panic-strategy warning; `panic = "abort"` retained)
-- `python3 tools/fuzz.py --cases 50 --seed 51 --compiler target/release/BrainFuck`:
+- `python3 tools/fuzz.py --cases 50 --seed 51 --compiler target/release/Splenium`:
   pass — 42 programs matched, 8 non-terminating skipped
 - Additional gate from the lane plan:
   `python3 tools/fuzz.py --cases 100 --seed 11 ...`: pass — 89 matched, 11 skipped;
   `python3 tools/fuzz.py --cases 50 --seed 12 --tape-cells 32 ...`: pass — 41
   matched, 14 skipped
-- `target/release/BrainFuck '+.' /tmp/bf-profile && /tmp/bf-profile | od -An -tu1`:
+- `target/release/Splenium '+.' /tmp/bf-profile && /tmp/bf-profile | od -An -tu1`:
   compiles and prints `1`
 - No source, test, tool, benchmark or README changes.
 
@@ -102,8 +102,8 @@ the host compiler link.
 ```sh
 # baseline
 cargo build --release
-stat -c '%s' target/release/BrainFuck
-sha256sum target/release/BrainFuck
+stat -c '%s' target/release/Splenium
+sha256sum target/release/Splenium
 python3 tools/bench_history.py record --label lane-05-before
 
 # build-time medians (3x each)
@@ -112,19 +112,19 @@ for i in 1 2 3; do cargo clean; time cargo build --release; \
 
 # candidate (Cargo.toml profile added)
 cargo build --release
-stat -c '%s' target/release/BrainFuck
-sha256sum target/release/BrainFuck
+stat -c '%s' target/release/Splenium
+sha256sum target/release/Splenium
 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --tests
 cargo test --release --tests
 cargo build --release
-python3 tools/fuzz.py --cases 50 --seed 51 --compiler target/release/BrainFuck
-python3 tools/fuzz.py --cases 100 --seed 11 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 50 --seed 51 --compiler target/release/Splenium
+python3 tools/fuzz.py --cases 100 --seed 11 --compiler target/release/Splenium
 python3 tools/fuzz.py --cases 50 --seed 12 --tape-cells 32 \
-  --compiler target/release/BrainFuck
-target/release/BrainFuck '+.' /tmp/bf-profile && /tmp/bf-profile | od -An -tu1
+  --compiler target/release/Splenium
+target/release/Splenium '+.' /tmp/bf-profile && /tmp/bf-profile | od -An -tu1
 
 python3 tools/bench_history.py record --label lane-05-after --allow-dirty
 python3 tools/bench_history.py compare \

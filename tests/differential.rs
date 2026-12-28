@@ -12,8 +12,8 @@ mod common;
 
 use common::{Scratch, compile_in, compile_with, run, toolchain_available};
 
-use brainfuck::interp;
-use brainfuck::{Config, Semantics};
+use splenium::interp;
+use splenium::{Config, Semantics};
 
 const STEP_BUDGET: u64 = interp::DEFAULT_STEP_BUDGET;
 const CASES: u32 = 120;
@@ -376,11 +376,11 @@ fn summarized_nest_matches_the_interpreter_for_every_control_value() {
             semantics,
             ..Config::default()
         };
-        let program = brainfuck::ir::build(&source, &cfg).expect("balanced program");
+        let program = splenium::ir::build(&source, &cfg).expect("balanced program");
         assert!(
             program
                 .iter()
-                .any(|op| matches!(op.kind, brainfuck::ir::Kind::TableAdd(_))),
+                .any(|op| matches!(op.kind, splenium::ir::Kind::TableAdd(_))),
             "tape {tape}: the cascade was not summarized"
         );
 
@@ -421,11 +421,11 @@ fn summarized_nest_matches_the_interpreter_on_the_aliased_tape() {
         source.push_str(">.");
     }
 
-    let program = brainfuck::ir::build(&source, &Config::default()).expect("balanced program");
+    let program = splenium::ir::build(&source, &Config::default()).expect("balanced program");
     assert!(
         program
             .iter()
-            .any(|op| matches!(op.kind, brainfuck::ir::Kind::TableAdd(_))),
+            .any(|op| matches!(op.kind, splenium::ir::Kind::TableAdd(_))),
         "the cascade was not summarized"
     );
 

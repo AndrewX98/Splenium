@@ -1,10 +1,10 @@
-BINARY := BrainFuck
+BINARY := Splenium
 SOURCES := $(shell find src -name '*.rs') Cargo.toml
 ARGS ?=
 
 all: $(BINARY)
 
-# `target/release/BrainFuck` is the real artifact; the root entry is a symlink
+# `target/release/Splenium` is the real artifact; the root entry is a symlink
 # so there is only ever one binary and it can never go stale.
 $(BINARY): $(SOURCES)
 	cargo build --release
@@ -64,7 +64,7 @@ bench-quick: $(BINARY)
 # Compare all available engines on randomly generated programs. `refs` clones
 # and builds the pinned reference engines into the gitignored bench/refs/.work.
 bench-random: $(BINARY) refs
-	python3 tools/bench_random.py --compiler target/release/BrainFuck $(ARGS)
+	python3 tools/bench_random.py --compiler target/release/Splenium $(ARGS)
 
 # Clone/build the pinned reference engines into bench/refs/.work and print paths.
 refs:

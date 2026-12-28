@@ -31,13 +31,13 @@ size unchanged (`+0.0%`) and stdout hashes `ok`.
 ## Before, reproduced on the base tree
 
 ```text
-$ ./BrainFuck @/tmp/deep.bf /tmp/deep
+$ ./Splenium @/tmp/deep.bf /tmp/deep
 thread 'main' (136455) has overflowed its stack
 fatal runtime error: stack overflow, aborting
 Aborted (core dumped)
 deep exit=134
 
-$ ./BrainFuck @/tmp/nonutf8.bf /tmp/nonutf8
+$ ./Splenium @/tmp/nonutf8.bf /tmp/nonutf8
 error: /tmp/nonutf8.bf: stream did not contain valid UTF-8
 nonutf8 exit=1
 ```
@@ -45,12 +45,12 @@ nonutf8 exit=1
 ## After
 
 ```text
-$ ./BrainFuck @/tmp/deep.bf /tmp/deep; echo "deep exit=$?"
+$ ./Splenium @/tmp/deep.bf /tmp/deep; echo "deep exit=$?"
 error: loop nesting deeper than 1024 levels at byte offset 1024
 deep exit=1
 
 $ printf '\xff+\x2e\xfe' > /tmp/nonutf8.bf
-$ ./BrainFuck @/tmp/nonutf8.bf /tmp/nonutf8 && /tmp/nonutf8 | od -An -tu1
+$ ./Splenium @/tmp/nonutf8.bf /tmp/nonutf8 && /tmp/nonutf8 | od -An -tu1
 /tmp/nonutf8   2 ops   896 B
    1
 ```
@@ -81,8 +81,8 @@ of aborting.
 
 ## Validation commands and results
 
-All commands were run from the worktree root. The root `./BrainFuck` symlink was
-created with `ln -sf target/release/BrainFuck BrainFuck` (it is gitignored).
+All commands were run from the worktree root. The root `./Splenium` symlink was
+created with `ln -sf target/release/Splenium Splenium` (it is gitignored).
 
 ```sh
 cargo fmt --check
@@ -101,11 +101,11 @@ cargo test --release --tests
 cargo build --release
 # exit 0
 
-python3 tools/fuzz.py --cases 100 --seed 41 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 100 --seed 41 --compiler target/release/Splenium
 # ok: 88 programs matched (12 skipped as non-terminating)
 
 python3 tools/fuzz.py --cases 50 --seed 42 --tape-cells 32 \
-  --compiler target/release/BrainFuck
+  --compiler target/release/Splenium
 # ok: 48 programs matched (7 skipped as non-terminating)
 ```
 

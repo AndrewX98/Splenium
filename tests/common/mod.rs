@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// The compiler binary cargo built for this test run.
-pub const COMPILER: &str = env!("CARGO_BIN_EXE_BrainFuck");
+pub const COMPILER: &str = env!("CARGO_BIN_EXE_Splenium");
 
 /// Upper bound for how long a compiled program may run in a test.
 const RUN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -25,7 +25,7 @@ impl Scratch {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "brainfuck-test-{}-{unique}-{tag}",
+            "splenium-test-{}-{unique}-{tag}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("create scratch dir");

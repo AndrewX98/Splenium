@@ -6,10 +6,10 @@
 `Makefile`, `README.md`. This lane changes only how the *host compiler* itself
 is built, never the programs it emits.
 
-**Goal:** make `target/release/BrainFuck` smaller and a little faster to run,
+**Goal:** make `target/release/Splenium` smaller and a little faster to run,
 without changing a single instruction of generated code.
 
-Baseline: `target/release/BrainFuck` is **632,072 B** on `6e53c6d` with the
+Baseline: `target/release/Splenium` is **632,072 B** on `6e53c6d` with the
 default release profile.
 
 ## Change
@@ -45,8 +45,8 @@ Compiler size:
 
 ```sh
 cargo build --release
-stat -c '%s' target/release/BrainFuck
-sha256sum target/release/BrainFuck
+stat -c '%s' target/release/Splenium
+sha256sum target/release/Splenium
 ```
 
 Build time, cold and warm (run each a couple of times and report the median):
@@ -80,13 +80,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test --tests
 cargo test --release --tests
 cargo build --release
-python3 tools/fuzz.py --cases 50 --seed 51 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 50 --seed 51 --compiler target/release/Splenium
 ```
 
 Also verify the release binary still works from a clean environment:
 
 ```sh
-target/release/BrainFuck '+.' /tmp/bf-profile && /tmp/bf-profile | od -An -tu1
+target/release/Splenium '+.' /tmp/bf-profile && /tmp/bf-profile | od -An -tu1
 ```
 
 ## Acceptance criteria

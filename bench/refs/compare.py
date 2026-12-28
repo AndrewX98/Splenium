@@ -395,8 +395,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--ours",
-        default=str(ROOT / "target" / "release" / "BrainFuck"),
-        help="our compiler binary (default: target/release/BrainFuck)",
+        default=str(ROOT / "target" / "release" / "Splenium"),
+        help="our compiler binary (default: target/release/Splenium)",
     )
     parser.add_argument("--bf-llvm", default=None, help="existing bf-llvm binary")
     parser.add_argument("--esotope", default=None, help="existing esotope-bfc binary")

@@ -2,7 +2,7 @@
 
 Base commit: `f7204c2` (the lane-01 branch point on top of `6e53c6d`)
 Candidate commit: working tree on `lane/01-codegen` (recorded in the branch commit)
-Compiler: `target/release/BrainFuck`  Flags: `-O1`
+Compiler: `target/release/Splenium`  Flags: `-O1`
 Machine: `3da7a6cd912ec08f` — AMD Ryzen 5 PRO 4650U, rustc 1.99.0-nightly
 
 ## Before / after
@@ -34,7 +34,7 @@ Total generated size over 11 common cases: **59,408 → 39,760 B (-33.1%)**.
 - The sub-millisecond cases are dominated by process startup; their run-time
   ratios (including the noisy `noio` 1.39x) are not meaningful.
 
-Host compiler size: `target/release/BrainFuck` = **639,264 B** (was 632,072 B).
+Host compiler size: `target/release/Splenium` = **639,264 B** (was 632,072 B).
 No new dependencies or warnings.
 
 ## Correctness
@@ -43,9 +43,9 @@ No new dependencies or warnings.
 - `cargo clippy --all-targets -- -D warnings`: pass
 - `cargo test --tests`: 81 lib + 31 CLI + 2 differential, pass
 - `cargo test --release --tests`: pass
-- `python3 tools/fuzz.py --cases 200 --seed 21 --compiler target/release/BrainFuck`:
+- `python3 tools/fuzz.py --cases 200 --seed 21 --compiler target/release/Splenium`:
   pass, 174 programs matched (26 non-terminating skipped)
-- `python3 tools/fuzz.py --cases 100 --seed 22 --tape-cells 32 --compiler target/release/BrainFuck`:
+- `python3 tools/fuzz.py --cases 100 --seed 22 --tape-cells 32 --compiler target/release/Splenium`:
   pass, 89 programs matched (16 non-terminating skipped)
 - Traced (`-g`) output is byte-for-byte identical to the base compiler for
   `hello.bf`, `fold.bf`, `loop.bf` and a nested-loop probe: both stdout and the
@@ -79,9 +79,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --tests
 cargo test --release --tests
 cargo build --release
-python3 tools/fuzz.py --cases 200 --seed 21 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 200 --seed 21 --compiler target/release/Splenium
 python3 tools/fuzz.py --cases 100 --seed 22 --tape-cells 32 \
-  --compiler target/release/BrainFuck
+  --compiler target/release/Splenium
 
 python3 tools/bench_history.py record --label lane-01-after --allow-dirty
 python3 tools/bench_history.py compare \

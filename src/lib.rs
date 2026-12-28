@@ -1,4 +1,4 @@
-//! BrainFuck — a Brainfuck compiler for x86-64 Linux.
+//! Splenium — a Brainfuck compiler for x86-64 Linux.
 //!
 //! Takes Brainfuck source, emits x86-64 assembly, assembles it with `as` and
 //! links a freestanding static executable with `ld`.

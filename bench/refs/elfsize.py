@@ -167,7 +167,7 @@ if __name__ == "__main__":
         _check("/bin/true")
 
     # Resolve relative to this file so the test works from any cwd.
-    bf = Path(__file__).resolve().parents[2] / "target" / "release" / "BrainFuck"
+    bf = Path(__file__).resolve().parents[2] / "target" / "release" / "Splenium"
     if bf.exists():
         # The Rust compiler artifact is dynamically linked against libc on a
         # normal host build; generated benchmark programs are static.  Verify

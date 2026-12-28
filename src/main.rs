@@ -1,8 +1,8 @@
-//! BrainFuck — a Brainfuck compiler for x86-64 Linux.
+//! Splenium — a Brainfuck compiler for x86-64 Linux.
 //!
 //! This binary is a thin wrapper: `cli` decides what to do, `pipeline` does it.
 
-use brainfuck::{cli, pipeline};
+use splenium::{cli, pipeline};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

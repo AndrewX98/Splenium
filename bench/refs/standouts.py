@@ -1977,7 +1977,7 @@ def main() -> int:
         default="conformance",
         help="`paths` prints the built reference binaries and exits",
     )
-    parser.add_argument("--ours", default=str(ROOT / "target" / "release" / "BrainFuck"))
+    parser.add_argument("--ours", default=str(ROOT / "target" / "release" / "Splenium"))
     parser.add_argument("--awib", default=None, help="existing awib binary")
     parser.add_argument("--tritium", default=None, help="existing Tritium bfi binary")
     parser.add_argument("--bf-llvm", default=None, help="existing bf-llvm binary")

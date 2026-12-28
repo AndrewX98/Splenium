@@ -133,9 +133,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --tests
 cargo test --release --tests
 cargo build --release
-python3 tools/fuzz.py --cases 200 --seed 31 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 200 --seed 31 --compiler target/release/Splenium
 python3 tools/fuzz.py --cases 100 --seed 32 --tape-cells 32 \
-  --compiler target/release/BrainFuck
+  --compiler target/release/Splenium
 ```
 
 Measure before and after with the ledger:

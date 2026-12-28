@@ -19,11 +19,11 @@ Run these on the base tree and save the output in the result file:
 python3 - <<'PY'
 open('/tmp/deep.bf', 'w').write('[' * 100000 + '-' + ']' * 100000)
 PY
-./BrainFuck @/tmp/deep.bf /tmp/deep
+./Splenium @/tmp/deep.bf /tmp/deep
 echo "exit=$?"        # currently 134: "has overflowed its stack"
 
 printf '\xff+\x2e\xfe' > /tmp/nonutf8.bf
-./BrainFuck @/tmp/nonutf8.bf /tmp/nonutf8
+./Splenium @/tmp/nonutf8.bf /tmp/nonutf8
 echo "exit=$?"        # currently 1: "stream did not contain valid UTF-8"
 ```
 
@@ -125,14 +125,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test --tests
 cargo test --release --tests
 cargo build --release
-python3 tools/fuzz.py --cases 100 --seed 41 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 100 --seed 41 --compiler target/release/Splenium
 python3 tools/fuzz.py --cases 50 --seed 42 --tape-cells 32 \
-  --compiler target/release/BrainFuck
+  --compiler target/release/Splenium
 
 # The two original repros:
-./BrainFuck @/tmp/deep.bf /tmp/deep; echo "deep exit=$?"
+./Splenium @/tmp/deep.bf /tmp/deep; echo "deep exit=$?"
 printf '\xff+\x2e\xfe' > /tmp/nonutf8.bf
-./BrainFuck @/tmp/nonutf8.bf /tmp/nonutf8 && /tmp/nonutf8 | od -An -tu1
+./Splenium @/tmp/nonutf8.bf /tmp/nonutf8 && /tmp/nonutf8 | od -An -tu1
 ```
 
 Record a benchmark for the record (the numbers should be unchanged):

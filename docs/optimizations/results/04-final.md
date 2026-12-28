@@ -2,7 +2,7 @@
 
 Final merged commit: `54b703de31d3` (lanes 01–03 plus the lane 05 compiler
 profile). Harness commit: `c7df27a` (the lane 04 tool/Makefile changes).
-Compiler: `target/release/BrainFuck`  Flags: `-O1`
+Compiler: `target/release/Splenium`  Flags: `-O1`
 Machine: `3da7a6cd912ec08f` — AMD Ryzen 5 PRO 4650U with Radeon Graphics,
 Linux 7.0.10-2-cachyos, 12 cores, `rustc 1.99.0-nightly (0e29c21d9 2026-07-21)`,
 GNU binutils 2.46.0.
@@ -61,7 +61,7 @@ the final merged record. Every output hash matches (`check = ok`):
   `BENCHMARKS.md`.
 - Two rough edges found by the run were fixed:
   - `make bench` now depends on the release binary, so it works from a clean
-    checkout instead of failing on a missing `./BrainFuck`.
+    checkout instead of failing on a missing `./Splenium`.
   - `report --markdown` preserves hand-written prose below the
     `<!-- bench_history:prose -->` marker, so `make bench-report` no longer
     erases the explanatory half of `BENCHMARKS.md`.
@@ -91,10 +91,10 @@ cargo build --release                # pass, 432,200 B compiler
 make clean && make bench             # rebuilt from empty target/, printed 39,760 B total
 make bench-list                      # pass
 make bench-report                    # regenerated BENCHMARKS.md, prose preserved
-python3 tools/fuzz.py --cases 100 --seed 11 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 100 --seed 11 --compiler target/release/Splenium
 # ok: 89 programs matched (11 skipped as non-terminating)
 python3 tools/fuzz.py --cases 50 --seed 12 --tape-cells 32 \
-  --compiler target/release/BrainFuck
+  --compiler target/release/Splenium
 # ok: 41 programs matched (14 skipped as non-terminating)
 git status --short                   # only the intended records and docs
 ```

@@ -159,7 +159,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", type=int, default=200)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--compiler", default="./BrainFuck")
+    parser.add_argument("--compiler", default="./Splenium")
     parser.add_argument(
         "--tape-cells",
         type=int,

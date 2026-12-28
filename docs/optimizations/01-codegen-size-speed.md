@@ -162,9 +162,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --tests
 cargo test --release --tests
 cargo build --release
-python3 tools/fuzz.py --cases 200 --seed 21 --compiler target/release/BrainFuck
+python3 tools/fuzz.py --cases 200 --seed 21 --compiler target/release/Splenium
 python3 tools/fuzz.py --cases 100 --seed 22 --tape-cells 32 \
-  --compiler target/release/BrainFuck
+  --compiler target/release/Splenium
 ```
 
 Before editing, save the base record:
@@ -182,7 +182,7 @@ python3 tools/bench_history.py compare \
 ```
 
 Write `docs/optimizations/results/01-codegen.md` with the comparison table, the
-size of `target/release/BrainFuck`, and the exact commands. Commit the JSON
+size of `target/release/Splenium`, and the exact commands. Commit the JSON
 records if your branch is allowed to; otherwise leave them untracked and say so.
 
 ## Acceptance criteria

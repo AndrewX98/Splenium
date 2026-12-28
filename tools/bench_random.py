@@ -414,7 +414,7 @@ def print_non_wins(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", default="./BrainFuck")
+    parser.add_argument("--compiler", default="./Splenium")
     parser.add_argument("--baseline", help="optional baseline compiler, measured as -O1")
     parser.add_argument("--opt", default="-O1", help="optimization flag for ours -O1 and baseline")
     parser.add_argument(
