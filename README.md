@@ -351,3 +351,7 @@ boundaries. It is *not* a proof:
 
 * x86-64 Linux only (system calls, `as`/`ld`).
 * `as` and `ld` must be on `PATH`; install binutils.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
