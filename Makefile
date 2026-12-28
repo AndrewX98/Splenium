@@ -27,7 +27,8 @@ chess: $(BINARY) examples/chess.bf
 chess-gen:
 	python3 tools/gen_chess.py -o examples/chess.bf
 
-# Cross-check and benchmark against awib and Tritium (network on first run).
+# Cross-check and benchmark against all pinned reference engines
+# (network on first run; sources/builds go into the gitignored bench/refs/.work).
 standouts: $(BINARY)
 	python3 bench/refs/standouts.py --mode all
 
@@ -60,25 +61,14 @@ bench-compile: $(BINARY)
 bench-quick: $(BINARY)
 	python3 bench/refs/standouts.py --mode bench --table all --repeat 1 $(ARGS)
 
-# The old standalone local-corpus target. The corpus is now internal to the
-# versioned ledger; point people at the cross-reference benchmark instead.
-bench-corpus:
-	@echo "bench-corpus was removed; use 'make bench' for the cross-reference table." >&2
-	@exit 2
+# Compare all available engines on randomly generated programs. `refs` clones
+# and builds the pinned reference engines into the gitignored bench/refs/.work.
+bench-random: $(BINARY) refs
+	python3 tools/bench_random.py --compiler target/release/BrainFuck $(ARGS)
 
-# Build (if needed) and print the pinned reference binaries.
+# Clone/build the pinned reference engines into bench/refs/.work and print paths.
 refs:
 	python3 bench/refs/standouts.py --mode paths
-
-# Build this tree and save a versioned record in bench/results/.
-bench-record:
-	python3 tools/bench_history.py record --allow-dirty
-
-bench-list:
-	python3 tools/bench_history.py list
-
-bench-report:
-	python3 tools/bench_history.py report --markdown BENCHMARKS.md
 
 # Public reference compilers (network on first run; LLVM/clang/cmake/ninja).
 bench-refs: $(BINARY)
@@ -88,4 +78,4 @@ clean:
 	rm -f $(BINARY)
 	cargo clean
 
-.PHONY: all test conformance chess chess-gen standouts torture fuzz bench bench-speed bench-size bench-compile bench-quick bench-corpus refs bench-record bench-list bench-report bench-refs clean
+.PHONY: all test conformance chess chess-gen standouts torture fuzz bench bench-speed bench-size bench-compile bench-quick bench-random refs bench-refs clean

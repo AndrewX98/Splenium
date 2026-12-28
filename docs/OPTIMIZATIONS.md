@@ -434,7 +434,7 @@ measurable. Do not skip phase 0.
 - Add every roadmap benchmark to `bench/` with deterministic output hashes:
   `loop`, `long`, `fold`, `mandelbrot`, `sierpinski`, `cat`, `dbfi`, plus a
   no-output compute case and a scan-heavy case.
-- Record the current ledger with `make bench-record`.
+- Record the current benchmark with `make bench`.
 - CI gates: `cargo fmt --check`, clippy `-D warnings`, `cargo test --tests`
   (debug and release), differential fuzz smoke, `bench` size/ops comparison
   with a no-regression threshold.
@@ -528,7 +528,7 @@ the ledger shows a win or a clear size reduction.
 
 ### Phase 6 — measure and publish
 
-- Add each phase as a ledger record and regenerate `BENCHMARKS.md`.
+- Re-run `make bench` and record the result in the change description.
 - Extend `bench/refs/compare.py` with `fold`, `dbfi`, and a scan-heavy case.
 - Keep `--strict` in CI once reference crashes are understood.
 - Document every semantic trade-off (EOF, tape size, non-termination guards).
@@ -545,7 +545,6 @@ The repository already has the right pieces; every new pass must use them.
 | differential tests | `tests/differential.rs` | random programs vs interpreter |
 | fuzz harness | `tools/fuzz.py` | longer randomized comparison |
 | corpus runner | `tools/bench.py` | deterministic size/ops/time |
-| ledger | `tools/bench_history.py`, `bench/results/` | per-version records |
 | reference comparison | `bench/refs/compare.py` | external output hashes and timings |
 
 ### Required checks for every optimization
@@ -696,6 +695,4 @@ Use the ring-buffer mapping or a wrap check when `off` can cross the boundary.
 
 - Our lane briefs and results: `docs/optimizations/`
 - Benchmark methodology: `bench/README.md`
-- Ledger: `bench/results/`
 - Reference harness: `bench/refs/README.md`, `bench/refs/compare.py`
-- Generated history: `BENCHMARKS.md`

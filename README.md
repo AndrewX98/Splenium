@@ -127,38 +127,23 @@ three, so `255` still lines up with `0` and the brackets never touch a digit.
 
 ## Performance and size
 
-`make bench` is the cross-reference benchmark: one run prints speed, generated
-size and compile time for this compiler and awib, Tritium, bf-llvm and
-esotope. Results are cached for the same compiler binary and machine, so a
-second run is instant; `make bench-quick` takes a quick sample. The full history
-and per-case numbers live in [BENCHMARKS.md](BENCHMARKS.md); `make bench-record`
-refreshes that ledger. This is the summary for the merged tree (lanes
-01–03 plus the size-focused build profile):
+`make bench` runs the cross-reference benchmark: one run prints speed, generated
+size and compile time for this compiler and the pinned awib, Tritium, bf-llvm and
+esotope engines. `make bench-quick` takes a one-sample pass; results are cached
+for the same compiler binary and machine, so later table queries are instant.
+The references are cloned and built automatically at pinned revisions into the
+gitignored `bench/refs/.work/` directory, and nothing third-party is committed;
+`make refs` builds them and prints their paths.
 
-| measurement | baseline `6e53c6d` | merged `54b703d` |
-|-------------|--------------------:|-----------------:|
-| generated size, 11 cases | 59,408 B | 39,760 B (-33.1%) |
-| `hello` | 1,512 B | 1,288 B |
-| `tictactoe` | 26,848 B | 17,088 B (-36.4%) |
-| `a134393` | 23,488 B | 14,864 B (-36.7%) |
-| `loop.bf` wall time | 383.66 ms | 365.75 ms |
-| host compiler | 632,072 B | 432,200 B (-31.6%) |
+`python3 tools/bench_random.py` runs the same engines on randomly generated
+programs to check that optimizations generalize beyond the fixed corpus (use
+`--help` for sampling, per-case winners and repeat options). See
+[bench/refs/METHODOLOGY.md](bench/refs/METHODOLOGY.md) for the benchmark method
+and [bench/refs/README.md](bench/refs/README.md) for reference details.
 
-`loop.bf` runs 10^8 non-foldable iterations. That makes it useful for timing and
-far too slow and noisy for CI, so it is run by hand rather than by the test
-suite.
-
-For a full inventory of every optimization in this compiler, the techniques used
-by the reference tools, and a prioritized plan for closing the remaining gaps,
-see [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
-
-Measurements are versioned with the code. `make bench-record` builds the current
-tree and writes one small JSON record under `bench/results/`; `make bench-list`
-shows every recorded version; `make bench-report` regenerates `BENCHMARKS.md`
-from those records. Git names the version, the JSON stores the measurement, and
-compiler binaries are rebuilt from the commit and never committed. Wall-clock
-times are only comparable within one `machine_id`, because the record hashes the
-host, Rust toolchain and binutils versions.
+For a full inventory of optimizations in this compiler, the techniques used by
+the reference tools, and remaining gaps, see
+[docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
 
 ## Layout
 

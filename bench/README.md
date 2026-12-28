@@ -39,7 +39,7 @@ programs, and a set of Cristofani/Tritium programs (`Collatz`, `Counter`,
 `SelfInt`, `Prime8`, `Life`, `Beer`, `Golden`, `numwarp`) — fetched from pinned
 repositories or vendored here. See [`refs/README.md`](refs/README.md).
 
-`tools/bench.py` is the internal corpus runner used by `tools/bench_history.py`
-to produce the versioned ledger; it is not a separate make target. The history
-of "which commit produced which size and speed" lives in Git without storing
-binaries. See `bench/results/README.md`.
+`tools/bench.py` is a standalone runner for the local `bench/*.bf` corpus.
+The cross-reference harness is `bench/refs/standouts.py` (`make bench`), and
+`tools/bench_random.py` compares all available engines on randomly generated
+programs.
